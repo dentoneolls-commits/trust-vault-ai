@@ -1,0 +1,173 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'dentoneolls@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerified() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isAdmin == true
+      );
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'plan', 'subscription_status', 'isAdmin', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'plan', 'subscription_status', 'isAdmin', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && data.plan in ['free', 'starter', 'growth', 'enterprise']
+        && data.subscription_status in ['inactive', 'active', 'pending', 'cancelled']
+        && data.isAdmin is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVaultDoc(data) {
+      return data.keys().hasAll(['userId', 'title', 'framework', 'content', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'title', 'framework', 'content', 'createdAt', 'updatedAt'])
+        && data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 && data.userId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.framework in ['SOC2', 'ISO27001', 'GDPR', 'HIPAA', 'Custom']
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 200000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentVerification(data) {
+      return data.keys().hasAll(['userId', 'email', 'plan', 'amountKES', 'mpesaCode', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'email', 'plan', 'amountKES', 'mpesaCode', 'status', 'createdAt', 'updatedAt'])
+        && data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 && data.userId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.plan in ['starter', 'growth', 'enterprise']
+        && data.amountKES is number && data.amountKES > 0 && data.amountKES <= 10000000
+        && data.mpesaCode is string && data.mpesaCode.size() == 10 && data.mpesaCode.matches('^[A-Z0-9]{10}$')
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Users collection: strict self-create with locked defaults; non-admins cannot alter plan/subscription_status/isAdmin
+    match /users/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isVerified()
+        && isValidId(uid)
+        && request.auth.uid == uid
+        && isValidUser(incoming())
+        && incoming().uid == uid
+        && incoming().plan == 'free'
+        && incoming().subscription_status == 'inactive'
+        && incoming().isAdmin == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isVerified()
+        && isValidId(uid)
+        && isValidUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Owner profile update (cannot touch plan, subscription_status, or isAdmin)
+          (request.auth.uid == uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+            && incoming().plan == existing().plan
+            && incoming().subscription_status == existing().subscription_status
+            && incoming().isAdmin == existing().isAdmin) ||
+          // Action: Admin plan/subscription/admin update
+          (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['plan', 'subscription_status', 'isAdmin', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // Knowledge Vault documents: strict user ownership
+    match /vault_docs/{docId} {
+      allow get: if isSignedIn() && isValidId(docId) && resource.data.userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isVerified()
+        && isValidId(docId)
+        && isValidVaultDoc(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isVerified()
+        && isValidId(docId)
+        && isValidVaultDoc(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'framework', 'content', 'updatedAt']);
+      allow delete: if isSignedIn()
+        && isVerified()
+        && isValidId(docId)
+        && existing().userId == request.auth.uid;
+    }
+
+    // Payment Verifications (M-Pesa Pochi La Biashara 0707312715): users create pending; only admins approve/reject
+    match /payment_verifications/{paymentId} {
+      allow get: if isSignedIn() && isValidId(paymentId) && (resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isVerified()
+        && isValidId(paymentId)
+        && isValidPaymentVerification(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+      allow update: if isSignedIn()
+        && isVerified()
+        && isValidId(paymentId)
+        && isValidPaymentVerification(incoming())
+        && isAdmin()
+        && existing().status == 'pending'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().userId == existing().userId
+        && incoming().email == existing().email
+        && incoming().plan == existing().plan
+        && incoming().amountKES == existing().amountKES
+        && incoming().mpesaCode == existing().mpesaCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if false;
+    }
+  }
+}
