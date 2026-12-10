@@ -90,7 +90,3 @@ export function formatCurrencyAmount(amountUSD: number, currency: CurrencyCode):
   const converted = convertFromUSD(amountUSD, currency);
   return `${cfg.symbol}${converted.toLocaleString('en-US')}`;
 }
-
-export function calculateKESAmount(plan: PaidPlanId): number {
-  return Math.round(PLANS[plan].monthlyUSD * CURRENCIES.KES.rateFromUSD);
-}

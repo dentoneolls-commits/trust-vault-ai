@@ -32,7 +32,7 @@ function AppShell() {
 
       <div className="flex-1">
         <Routes>
-          <Route path="/" element={<WorkspacePage />} />
+          <Route path="/" element={<WorkspacePage onOpenUpgrade={openUpgradeWithPlan} />} />
           <Route
             path="/pricing"
             element={

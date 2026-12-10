@@ -17,7 +17,7 @@ export const Header: React.FC<HeaderProps> = ({
   onCurrencyChange,
   onOpenUpgrade,
 }) => {
-  const { user, profile, isAdmin, signOut } = useAuth();
+  const { user, profile, isAdmin, trialStatus, hasPaidAccess, signOut } = useAuth();
   const { canNativeInstall, isInstalled, isIOS, install } = usePWAInstall();
   const [showInstallGuide, setShowInstallGuide] = useState(false);
   const location = useLocation();
@@ -105,9 +105,11 @@ export const Header: React.FC<HeaderProps> = ({
                   onClick={onOpenUpgrade}
                   className="h-9 px-3.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  {profile?.subscription_status === 'active' && profile.plan !== 'free'
+                  {hasPaidAccess && profile
                     ? `Plan: ${profile.plan.charAt(0).toUpperCase() + profile.plan.slice(1)}`
-                    : 'Upgrade Plan'}
+                    : trialStatus.isTrialActive
+                      ? '24h Trial Active'
+                      : 'Upgrade Plan'}
                 </button>
                 <button
                   type="button"

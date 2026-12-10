@@ -1,6 +1,6 @@
 export type PlanId = 'free' | 'starter' | 'growth' | 'enterprise';
 export type PaidPlanId = 'starter' | 'growth' | 'enterprise';
-export type SubscriptionStatus = 'inactive' | 'active' | 'pending' | 'cancelled';
+export type SubscriptionStatus = 'inactive' | 'active' | 'cancelled';
 export type CurrencyCode = 'USD' | 'KES' | 'EUR' | 'GBP' | 'NGN' | 'ZAR' | 'AED';
 export type PolicyFramework = 'SOC2' | 'ISO27001' | 'GDPR' | 'HIPAA' | 'Custom';
 export type ComplianceStatus = 'Compliant' | 'Partial' | 'Gap';
@@ -29,6 +29,12 @@ export interface ComplianceAnswer {
   approved: boolean;
 }
 
+export interface FirestoreTimestampLike {
+  toMillis?: () => number;
+  seconds?: number;
+  nanoseconds?: number;
+}
+
 export interface UserProfile {
   uid: string;
   email: string;
@@ -36,18 +42,34 @@ export interface UserProfile {
   plan: PlanId;
   subscription_status: SubscriptionStatus;
   isAdmin: boolean;
-  createdAt?: unknown;
-  updatedAt?: unknown;
+  trialStartedAt?: FirestoreTimestampLike | null;
+  trialFingerprint?: string;
+  trialEmailHash?: string;
+  normalizedEmail?: string;
+  lastPaymentOrderId?: string;
+  createdAt?: FirestoreTimestampLike | null;
+  updatedAt?: FirestoreTimestampLike | null;
 }
 
-export interface PaymentVerification {
+export interface TrialStatus {
+  hasClaimedTrial: boolean;
+  isTrialActive: boolean;
+  isTrialExpired: boolean;
+  remainingMs: number;
+  startedAtMs: number | null;
+  expiresAtMs: number | null;
+}
+
+export interface PayPalOrder {
   id: string;
   userId: string;
   email: string;
+  orderId: string;
+  captureId: string;
   plan: PaidPlanId;
-  amountKES: number;
-  mpesaCode: string;
-  status: 'pending' | 'approved' | 'rejected';
-  createdAt?: { seconds: number; nanoseconds: number } | null;
-  updatedAt?: { seconds: number; nanoseconds: number } | null;
+  amountUSD: number;
+  currency: 'USD';
+  status: 'COMPLETED';
+  payerEmail?: string;
+  createdAt?: FirestoreTimestampLike | null;
 }

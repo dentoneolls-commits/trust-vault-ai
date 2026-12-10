@@ -2,7 +2,7 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Authenticated TrustVault AI workspace user profile, subscription tier, and role status.",
+      "description": "Authenticated TrustVault AI workspace user profile, subscription tier, 24-hour trial state, and role status.",
       "type": "object",
       "properties": {
         "uid": {
@@ -33,11 +33,44 @@
         "subscription_status": {
           "type": "string",
           "description": "Current billing status.",
-          "enum": ["inactive", "active", "pending", "cancelled"]
+          "enum": ["inactive", "active", "cancelled"]
         },
         "isAdmin": {
           "type": "boolean",
           "description": "Platform administrator flag."
+        },
+        "trialStartedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the 24-hour free trial began."
+        },
+        "trialFingerprint": {
+          "type": "string",
+          "description": "SHA-256 browser device fingerprint logged at trial start.",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "trialEmailHash": {
+          "type": "string",
+          "description": "SHA-256 hash of normalized email logged at trial start.",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "normalizedEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Normalized email address (dots and + aliases stripped for Gmail).",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "lastPaymentOrderId": {
+          "type": "string",
+          "description": "Most recent completed PayPal order ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
         "createdAt": {
           "type": "string",
@@ -94,14 +127,14 @@
       },
       "required": ["userId", "title", "framework", "content", "createdAt", "updatedAt"]
     },
-    "PaymentVerification": {
-      "title": "PaymentVerification",
-      "description": "M-Pesa Pochi La Biashara (0707312715) payment verification submission awaiting admin approval.",
+    "PayPalOrder": {
+      "title": "PayPalOrder",
+      "description": "Completed PayPal checkout order receipt unlocking a TrustVault AI subscription tier.",
       "type": "object",
       "properties": {
         "userId": {
           "type": "string",
-          "description": "Submitting user UID.",
+          "description": "Purchasing user UID.",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
@@ -109,57 +142,137 @@
         "email": {
           "type": "string",
           "format": "email",
-          "description": "Submitting user email.",
+          "description": "Purchasing user email.",
           "minLength": 3,
           "maxLength": 254
         },
+        "orderId": {
+          "type": "string",
+          "description": "PayPal order ID matching document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "captureId": {
+          "type": "string",
+          "description": "PayPal capture transaction ID.",
+          "minLength": 1,
+          "maxLength": 128
+        },
         "plan": {
           "type": "string",
-          "description": "Requested upgrade plan.",
+          "description": "Purchased subscription tier.",
           "enum": ["starter", "growth", "enterprise"]
         },
-        "amountKES": {
+        "amountUSD": {
           "type": "number",
-          "description": "Converted KES payment amount."
+          "description": "Captured USD amount matching the plan price."
         },
-        "mpesaCode": {
+        "currency": {
           "type": "string",
-          "description": "10-character M-Pesa confirmation transaction code.",
-          "minLength": 10,
-          "maxLength": 10,
-          "pattern": "^[A-Z0-9]{10}$"
+          "description": "Settlement currency code.",
+          "enum": ["USD"]
         },
         "status": {
           "type": "string",
-          "description": "Verification review status.",
-          "enum": ["pending", "approved", "rejected"]
+          "description": "PayPal capture status.",
+          "enum": ["COMPLETED"]
+        },
+        "payerEmail": {
+          "type": "string",
+          "description": "Payer email returned by PayPal.",
+          "minLength": 0,
+          "maxLength": 254
         },
         "createdAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Server submission timestamp."
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server review timestamp."
+          "description": "Server timestamp of order capture recording."
         }
       },
-      "required": ["userId", "email", "plan", "amountKES", "mpesaCode", "status", "createdAt", "updatedAt"]
+      "required": ["userId", "email", "orderId", "captureId", "plan", "amountUSD", "currency", "status", "createdAt"]
+    },
+    "TrialEmailClaim": {
+      "title": "TrialEmailClaim",
+      "description": "Immutable claim record keyed by SHA-256 of normalized email to block + aliases on 24-hour free trials.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Claiming user UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "claimHash": {
+          "type": "string",
+          "description": "SHA-256 hash of normalized email matching document ID.",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "claimedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when trial was claimed."
+        }
+      },
+      "required": ["uid", "claimHash", "claimedAt"]
+    },
+    "TrialDeviceClaim": {
+      "title": "TrialDeviceClaim",
+      "description": "Immutable claim record keyed by SHA-256 browser device fingerprint to block multiple trials per device.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Claiming user UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "claimHash": {
+          "type": "string",
+          "description": "SHA-256 browser fingerprint hash matching document ID.",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "userAgentSummary": {
+          "type": "string",
+          "description": "Short non-PII device/browser summary.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "claimedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when device claimed a trial."
+        }
+      },
+      "required": ["uid", "claimHash", "userAgentSummary", "claimedAt"]
     }
   },
   "firestore": {
     "/users/{uid}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "User profile, subscription plan, and admin flag keyed by Auth UID."
+      "description": "User profile, subscription plan, 24-hour trial timestamp, and admin flag keyed by Auth UID."
     },
     "/vault_docs/{docId}": {
       "schema": { "$ref": "#/entities/VaultDoc" },
       "description": "User-scoped Knowledge Vault compliance documents."
     },
-    "/payment_verifications/{paymentId}": {
-      "schema": { "$ref": "#/entities/PaymentVerification" },
-      "description": "M-Pesa payment verification queue reviewed by admins."
+    "/paypal_orders/{orderId}": {
+      "schema": { "$ref": "#/entities/PayPalOrder" },
+      "description": "Completed PayPal checkout order receipts."
+    },
+    "/trial_email_claims/{claimId}": {
+      "schema": { "$ref": "#/entities/TrialEmailClaim" },
+      "description": "Unique normalized-email trial claims preventing + alias abuse."
+    },
+    "/trial_device_claims/{claimId}": {
+      "schema": { "$ref": "#/entities/TrialDeviceClaim" },
+      "description": "Unique device fingerprint trial claims preventing multi-trial abuse."
     }
   }
 }

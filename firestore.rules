@@ -11,6 +11,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidHex64(val) {
+      return val is string && val.size() == 64 && val.matches('^[a-f0-9]{64}$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -27,6 +31,10 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isGoogleUser() {
+      return isVerified() && request.auth.token.firebase.sign_in_provider == 'google.com';
+    }
+
     function isBootstrappedAdmin() {
       return isVerified() && request.auth.token.email == 'dentoneolls@gmail.com';
     }
@@ -41,13 +49,32 @@ service cloud.firestore {
 
     function isValidUser(data) {
       return data.keys().hasAll(['uid', 'email', 'plan', 'subscription_status', 'isAdmin', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'plan', 'subscription_status', 'isAdmin', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'plan',
+          'subscription_status',
+          'isAdmin',
+          'trialStartedAt',
+          'trialFingerprint',
+          'trialEmailHash',
+          'normalizedEmail',
+          'lastPaymentOrderId',
+          'createdAt',
+          'updatedAt'
+        ])
         && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
         && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
         && data.plan in ['free', 'starter', 'growth', 'enterprise']
-        && data.subscription_status in ['inactive', 'active', 'pending', 'cancelled']
+        && data.subscription_status in ['inactive', 'active', 'cancelled']
         && data.isAdmin is bool
+        && (!('trialStartedAt' in data) || data.trialStartedAt is timestamp)
+        && (!('trialFingerprint' in data) || isValidHex64(data.trialFingerprint))
+        && (!('trialEmailHash' in data) || isValidHex64(data.trialEmailHash))
+        && (!('normalizedEmail' in data) || (data.normalizedEmail is string && data.normalizedEmail.size() >= 3 && data.normalizedEmail.size() <= 254))
+        && (!('lastPaymentOrderId' in data) || isValidId(data.lastPaymentOrderId))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -63,20 +90,42 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidPaymentVerification(data) {
-      return data.keys().hasAll(['userId', 'email', 'plan', 'amountKES', 'mpesaCode', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['userId', 'email', 'plan', 'amountKES', 'mpesaCode', 'status', 'createdAt', 'updatedAt'])
+    function isValidPayPalOrder(data) {
+      return data.keys().hasAll(['userId', 'email', 'orderId', 'captureId', 'plan', 'amountUSD', 'currency', 'status', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'email', 'orderId', 'captureId', 'plan', 'amountUSD', 'currency', 'status', 'payerEmail', 'createdAt'])
         && data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 && data.userId.matches('^[a-zA-Z0-9_\\-]+$')
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && isValidId(data.orderId)
+        && data.captureId is string && data.captureId.size() >= 1 && data.captureId.size() <= 128
         && data.plan in ['starter', 'growth', 'enterprise']
-        && data.amountKES is number && data.amountKES > 0 && data.amountKES <= 10000000
-        && data.mpesaCode is string && data.mpesaCode.size() == 10 && data.mpesaCode.matches('^[A-Z0-9]{10}$')
-        && data.status in ['pending', 'approved', 'rejected']
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && data.amountUSD is number
+        && ((data.plan == 'starter' && data.amountUSD == 299)
+          || (data.plan == 'growth' && data.amountUSD == 799)
+          || (data.plan == 'enterprise' && data.amountUSD == 1499))
+        && data.currency == 'USD'
+        && data.status == 'COMPLETED'
+        && (!('payerEmail' in data) || (data.payerEmail is string && data.payerEmail.size() <= 254))
+        && data.createdAt is timestamp;
     }
 
-    // Users collection: strict self-create with locked defaults; non-admins cannot alter plan/subscription_status/isAdmin
+    function isValidTrialEmailClaim(data) {
+      return data.keys().hasAll(['uid', 'claimHash', 'claimedAt'])
+        && data.keys().hasOnly(['uid', 'claimHash', 'claimedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && isValidHex64(data.claimHash)
+        && data.claimedAt is timestamp;
+    }
+
+    function isValidTrialDeviceClaim(data) {
+      return data.keys().hasAll(['uid', 'claimHash', 'userAgentSummary', 'claimedAt'])
+        && data.keys().hasOnly(['uid', 'claimHash', 'userAgentSummary', 'claimedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && isValidHex64(data.claimHash)
+        && data.userAgentSummary is string && data.userAgentSummary.size() >= 1 && data.userAgentSummary.size() <= 120
+        && data.claimedAt is timestamp;
+    }
+
+    // Users collection: strict self-create, atomic 24-hour Google trial start, atomic PayPal order unlock, and admin management
     match /users/{uid} {
       allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
@@ -89,6 +138,11 @@ service cloud.firestore {
         && incoming().plan == 'free'
         && incoming().subscription_status == 'inactive'
         && incoming().isAdmin == false
+        && !('trialStartedAt' in incoming())
+        && !('trialFingerprint' in incoming())
+        && !('trialEmailHash' in incoming())
+        && !('normalizedEmail' in incoming())
+        && !('lastPaymentOrderId' in incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn()
@@ -100,13 +154,40 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action: Owner profile update (cannot touch plan, subscription_status, or isAdmin)
+          // Action 1: Owner displayName update (cannot touch billing, role, or trial fields)
           (request.auth.uid == uid
             && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
             && incoming().plan == existing().plan
             && incoming().subscription_status == existing().subscription_status
             && incoming().isAdmin == existing().isAdmin) ||
-          // Action: Admin plan/subscription/admin update
+          // Action 2: Owner starts one-time 24-hour free trial (Google Sign-In required + atomic email & device claim docs)
+          (request.auth.uid == uid
+            && isGoogleUser()
+            && !('trialStartedAt' in existing())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['trialStartedAt', 'trialFingerprint', 'trialEmailHash', 'normalizedEmail', 'updatedAt'])
+            && incoming().trialStartedAt == request.time
+            && isValidHex64(incoming().trialFingerprint)
+            && isValidHex64(incoming().trialEmailHash)
+            && incoming().normalizedEmail is string && incoming().normalizedEmail.size() >= 3 && incoming().normalizedEmail.size() <= 254
+            && incoming().plan == existing().plan
+            && incoming().subscription_status == existing().subscription_status
+            && incoming().isAdmin == existing().isAdmin
+            && existsAfter(/databases/$(database)/documents/trial_email_claims/$(incoming().trialEmailHash))
+            && getAfter(/databases/$(database)/documents/trial_email_claims/$(incoming().trialEmailHash)).data.uid == uid
+            && existsAfter(/databases/$(database)/documents/trial_device_claims/$(incoming().trialFingerprint))
+            && getAfter(/databases/$(database)/documents/trial_device_claims/$(incoming().trialFingerprint)).data.uid == uid) ||
+          // Action 3: Owner unlocks paid plan atomically alongside a completed PayPal order receipt
+          (request.auth.uid == uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['plan', 'subscription_status', 'lastPaymentOrderId', 'updatedAt'])
+            && incoming().plan in ['starter', 'growth', 'enterprise']
+            && incoming().subscription_status == 'active'
+            && incoming().isAdmin == existing().isAdmin
+            && isValidId(incoming().lastPaymentOrderId)
+            && existsAfter(/databases/$(database)/documents/paypal_orders/$(incoming().lastPaymentOrderId))
+            && getAfter(/databases/$(database)/documents/paypal_orders/$(incoming().lastPaymentOrderId)).data.userId == uid
+            && getAfter(/databases/$(database)/documents/paypal_orders/$(incoming().lastPaymentOrderId)).data.plan == incoming().plan
+            && getAfter(/databases/$(database)/documents/paypal_orders/$(incoming().lastPaymentOrderId)).data.status == 'COMPLETED') ||
+          // Action 4: Admin plan/subscription/admin update
           (isAdmin()
             && incoming().diff(existing()).affectedKeys().hasOnly(['plan', 'subscription_status', 'isAdmin', 'updatedAt']))
         );
@@ -139,34 +220,49 @@ service cloud.firestore {
         && existing().userId == request.auth.uid;
     }
 
-    // Payment Verifications (M-Pesa Pochi La Biashara 0707312715): users create pending; only admins approve/reject
-    match /payment_verifications/{paymentId} {
-      allow get: if isSignedIn() && isValidId(paymentId) && (resource.data.userId == request.auth.uid || isAdmin());
+    // Completed PayPal Checkout Orders (immutable receipts)
+    match /paypal_orders/{orderId} {
+      allow get: if isSignedIn() && isValidId(orderId) && (resource.data.userId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
       allow create: if isSignedIn()
         && isVerified()
-        && isValidId(paymentId)
-        && isValidPaymentVerification(incoming())
+        && isValidId(orderId)
+        && isValidPayPalOrder(incoming())
         && incoming().userId == request.auth.uid
-        && incoming().status == 'pending'
+        && incoming().orderId == orderId
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/users/$(request.auth.uid));
-      allow update: if isSignedIn()
-        && isVerified()
-        && isValidId(paymentId)
-        && isValidPaymentVerification(incoming())
-        && isAdmin()
-        && existing().status == 'pending'
-        && incoming().status in ['approved', 'rejected']
-        && incoming().userId == existing().userId
-        && incoming().email == existing().email
-        && incoming().plan == existing().plan
-        && incoming().amountKES == existing().amountKES
-        && incoming().mpesaCode == existing().mpesaCode
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Trial Email Claims (non-PII SHA-256 hash of normalized email; blocks + aliases)
+    match /trial_email_claims/{claimId} {
+      allow get: if isSignedIn() && isVerified() && isValidHex64(claimId);
+      allow list: if isAdmin();
+      allow create: if isSignedIn()
+        && isGoogleUser()
+        && isValidHex64(claimId)
+        && isValidTrialEmailClaim(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().claimHash == claimId
+        && incoming().claimedAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Trial Device Fingerprint Claims (non-PII SHA-256 device hash; blocks multi-trial per device)
+    match /trial_device_claims/{claimId} {
+      allow get: if isSignedIn() && isVerified() && isValidHex64(claimId);
+      allow list: if isAdmin();
+      allow create: if isSignedIn()
+        && isGoogleUser()
+        && isValidHex64(claimId)
+        && isValidTrialDeviceClaim(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().claimHash == claimId
+        && incoming().claimedAt == request.time;
+      allow update: if false;
       allow delete: if false;
     }
   }

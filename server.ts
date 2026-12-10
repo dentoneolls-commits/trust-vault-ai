@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -10,6 +11,139 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
+
+const DEFAULT_PAYPAL_CLIENT_ID =
+  'BAAdigt4bbp-Pp8kCMnm0QRhv8r2mDsYYKutt5IceM2Pw8eqRIy4KaWDlaOsvGLIbOdlYNzvYB5zhuNTng';
+
+const PLAN_PRICES_USD = {
+  starter: 299,
+  growth: 799,
+  enterprise: 1499,
+} as const;
+
+type PaidPlanId = keyof typeof PLAN_PRICES_USD;
+
+let cachedFirebaseProjectId: string | null = null;
+function getFirebaseProjectId(): string {
+  if (cachedFirebaseProjectId) return cachedFirebaseProjectId;
+  const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
+  const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { projectId?: string };
+  if (!raw.projectId) {
+    throw new Error('Firebase projectId is missing in firebase-applet-config.json.');
+  }
+  cachedFirebaseProjectId = raw.projectId;
+  return cachedFirebaseProjectId;
+}
+
+let certCache: { certs: Record<string, string>; expiresAt: number } | null = null;
+async function getFirebasePublicCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (certCache && now < certCache.expiresAt) {
+    return certCache.certs;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(
+      'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+      { signal: controller.signal }
+    );
+    if (!res.ok) {
+      throw new Error(`Failed to fetch Firebase public keys (${res.status}).`);
+    }
+    const certs = (await res.json()) as Record<string, string>;
+    const cacheControl = res.headers.get('cache-control') || '';
+    const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+    const maxAgeSec = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) : 3600;
+    certCache = { certs, expiresAt: now + maxAgeSec * 1000 };
+    return certs;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function verifyFirebaseBearerToken(
+  authHeader: string | undefined
+): Promise<{ uid: string; email: string }> {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    throw new Error('Missing Authorization Bearer token.');
+  }
+  const token = authHeader.slice('Bearer '.length).trim();
+  const parts = token.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Invalid Firebase ID token format.');
+  }
+
+  const [encodedHeader, encodedPayload, encodedSignature] = parts;
+  const header = JSON.parse(Buffer.from(encodedHeader, 'base64url').toString('utf8')) as {
+    alg?: string;
+    kid?: string;
+  };
+  const payload = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8')) as {
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    email?: string;
+    email_verified?: boolean;
+    exp?: number;
+    iat?: number;
+    auth_time?: number;
+  };
+
+  if (header.alg !== 'RS256' || !header.kid) {
+    throw new Error('Unsupported Firebase token signature algorithm.');
+  }
+
+  const certs = await getFirebasePublicCerts();
+  const publicCert = certs[header.kid];
+  if (!publicCert) {
+    throw new Error('Unable to match Firebase signing certificate.');
+  }
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${encodedHeader}.${encodedPayload}`);
+  verifier.end();
+  const validSig = verifier.verify(publicCert, Buffer.from(encodedSignature, 'base64url'));
+  if (!validSig) {
+    throw new Error('Invalid Firebase ID token signature.');
+  }
+
+  const projectId = getFirebaseProjectId();
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== projectId) {
+    throw new Error('Firebase ID token audience mismatch.');
+  }
+  if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
+    throw new Error('Firebase ID token issuer mismatch.');
+  }
+  if (typeof payload.sub !== 'string' || !payload.sub || payload.sub.length > 128) {
+    throw new Error('Firebase ID token subject is missing.');
+  }
+  if (payload.email_verified !== true) {
+    throw new Error('Verified email address is required.');
+  }
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+    throw new Error('Firebase ID token has expired.');
+  }
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
+    throw new Error('Firebase ID token issued-at timestamp is invalid.');
+  }
+  if (typeof payload.auth_time !== 'number' || payload.auth_time > nowSec + 300) {
+    throw new Error('Firebase ID token auth timestamp is invalid.');
+  }
+
+  return {
+    uid: payload.sub,
+    email: typeof payload.email === 'string' ? payload.email : '',
+  };
+}
+
+function getPayPalApiBase(): string {
+  return process.env.PAYPAL_ENVIRONMENT === 'sandbox'
+    ? 'https://api-m.sandbox.paypal.com'
+    : 'https://api-m.paypal.com';
+}
 
 interface VaultDocInput {
   title: string;
@@ -299,6 +433,179 @@ ${questionBlock}`,
               ? 403
               : 500;
       res.status(statusCode).json({ error: message });
+    }
+  });
+
+  // Server-side PayPal REST order verification (uses PAYPAL_CLIENT_SECRET)
+  app.post('/api/paypal/verify-order', async (req, res) => {
+    let authUser: { uid: string; email: string };
+    try {
+      authUser = await verifyFirebaseBearerToken(req.headers.authorization);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unauthorized';
+      res.status(401).json({ error: msg });
+      return;
+    }
+
+    const clientSecret = process.env.PAYPAL_CLIENT_SECRET?.trim();
+    if (!clientSecret) {
+      res.status(503).json({
+        error:
+          'PAYPAL_CLIENT_SECRET is not configured on the server yet. Add PAYPAL_CLIENT_SECRET in AI Studio Secrets (or your hosting environment variables) to enable payment verification.',
+        missingSecret: true,
+      });
+      return;
+    }
+
+    const body = req.body as { orderId?: unknown; selectedPlan?: unknown };
+    const orderId = typeof body?.orderId === 'string' ? body.orderId.trim() : '';
+    const selectedPlan = typeof body?.selectedPlan === 'string' ? body.selectedPlan.trim() : '';
+
+    if (!/^[a-zA-Z0-9_-]{5,128}$/.test(orderId)) {
+      res.status(400).json({ error: 'Invalid PayPal orderId format.' });
+      return;
+    }
+    if (selectedPlan !== 'starter' && selectedPlan !== 'growth' && selectedPlan !== 'enterprise') {
+      res.status(400).json({ error: 'Invalid subscription plan specified.' });
+      return;
+    }
+
+    const planId = selectedPlan as PaidPlanId;
+    const expectedAmountUSD = PLAN_PRICES_USD[planId];
+    const clientId = process.env.PAYPAL_CLIENT_ID?.trim() || DEFAULT_PAYPAL_CLIENT_ID;
+    const paypalBase = getPayPalApiBase();
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+
+    try {
+      const basicAuth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+      const tokenRes = await fetch(`${paypalBase}/v1/oauth2/token`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${basicAuth}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: 'grant_type=client_credentials',
+        signal: controller.signal,
+      });
+
+      if (!tokenRes.ok) {
+        const errText = await tokenRes.text().catch(() => '');
+        console.error('PayPal OAuth token error:', tokenRes.status, errText);
+        res.status(502).json({
+          error:
+            'PayPal server authentication failed. Confirm PAYPAL_CLIENT_SECRET matches your Live PayPal Client ID.',
+        });
+        return;
+      }
+
+      const tokenJson = (await tokenRes.json()) as { access_token?: string };
+      if (!tokenJson.access_token) {
+        res.status(502).json({ error: 'PayPal did not return an OAuth access token.' });
+        return;
+      }
+
+      const orderRes = await fetch(
+        `${paypalBase}/v2/checkout/orders/${encodeURIComponent(orderId)}`,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${tokenJson.access_token}`,
+            'Content-Type': 'application/json',
+          },
+          signal: controller.signal,
+        }
+      );
+
+      if (!orderRes.ok) {
+        const errText = await orderRes.text().catch(() => '');
+        console.error('PayPal order lookup error:', orderRes.status, errText);
+        res.status(400).json({
+          error: 'Could not find a valid PayPal order matching that ID.',
+        });
+        return;
+      }
+
+      const orderData = (await orderRes.json()) as {
+        id?: string;
+        status?: string;
+        payer?: { email_address?: string };
+        purchase_units?: Array<{
+          custom_id?: string;
+          amount?: { currency_code?: string; value?: string };
+          payments?: {
+            captures?: Array<{
+              id?: string;
+              status?: string;
+              amount?: { currency_code?: string; value?: string };
+            }>;
+          };
+        }>;
+      };
+
+      if (orderData.id !== orderId || orderData.status !== 'COMPLETED') {
+        res.status(402).json({
+          error: `PayPal order status is "${orderData.status || 'UNKNOWN'}". Payment must be COMPLETED before unlocking features.`,
+        });
+        return;
+      }
+
+      const unit = orderData.purchase_units?.[0];
+      if (!unit) {
+        res.status(400).json({ error: 'PayPal order is missing purchase unit details.' });
+        return;
+      }
+
+      const expectedCustomId = `${authUser.uid}:${planId}`;
+      if (unit.custom_id !== expectedCustomId) {
+        res.status(403).json({
+          error: 'PayPal order does not match this signed-in account and selected plan.',
+        });
+        return;
+      }
+
+      const completedCapture = unit.payments?.captures?.find(
+        (cap) => cap.status === 'COMPLETED'
+      );
+      if (!completedCapture?.id) {
+        res.status(402).json({
+          error: 'No completed PayPal payment capture was found for this order.',
+        });
+        return;
+      }
+
+      const paidCurrency =
+        completedCapture.amount?.currency_code || unit.amount?.currency_code || '';
+      const paidValue = Number(completedCapture.amount?.value ?? unit.amount?.value ?? NaN);
+
+      if (
+        paidCurrency !== 'USD' ||
+        !Number.isFinite(paidValue) ||
+        Math.abs(paidValue - expectedAmountUSD) >= 0.01
+      ) {
+        res.status(402).json({
+          error: `Verified PayPal amount (${paidValue} ${paidCurrency}) does not match $${expectedAmountUSD}.00 USD for the ${planId} plan.`,
+        });
+        return;
+      }
+
+      res.json({
+        verified: true,
+        orderId,
+        captureId: completedCapture.id,
+        plan: planId,
+        amountUSD: expectedAmountUSD,
+        currency: 'USD',
+        payerEmail: orderData.payer?.email_address || authUser.email,
+      });
+    } catch (err) {
+      console.error('PayPal verification failed:', err);
+      res.status(502).json({
+        error: 'Unable to verify PayPal payment with PayPal servers. Please retry.',
+      });
+    } finally {
+      clearTimeout(timeout);
     }
   });
 

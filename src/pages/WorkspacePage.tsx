@@ -15,11 +15,13 @@ import {
 import {
   AlertCircle,
   Check,
+  Clock,
   Database,
   Download,
   FileSpreadsheet,
   FileText,
   Loader2,
+  Lock,
   Plus,
   Search,
   Sparkles,
@@ -29,9 +31,11 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { SAMPLE_QUESTIONS, SAMPLE_VAULT_DOCS } from '../lib/sampleData';
+import { formatTrialRemaining } from '../lib/trialProtection';
 import type {
   ComplianceAnswer,
   ComplianceStatus,
+  PaidPlanId,
   PolicyFramework,
   QuestionItem,
   VaultDocument,
@@ -39,8 +43,25 @@ import type {
 
 type ConfidenceFilter = 'all' | 'high' | 'review';
 
-export const WorkspacePage: React.FC = () => {
-  const { user } = useAuth();
+interface WorkspacePageProps {
+  onOpenUpgrade: (plan?: PaidPlanId) => void;
+}
+
+export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) => {
+  const {
+    user,
+    profile,
+    isGoogleUser,
+    trialStatus,
+    hasPaidAccess,
+    hasProAccess,
+    signInWithGoogle,
+    startFreeTrial,
+  } = useAuth();
+
+  // Trial activation state
+  const [trialBusy, setTrialBusy] = useState(false);
+  const [trialError, setTrialError] = useState<string | null>(null);
 
   // Left panel: Knowledge Vault state
   const [cloudDocs, setCloudDocs] = useState<VaultDocument[]>([]);
@@ -128,6 +149,22 @@ export const WorkspacePage: React.FC = () => {
     });
   }, [parsedQuestions, questionsText]);
 
+  const handleStartFreeTrial = async () => {
+    setTrialError(null);
+    setTrialBusy(true);
+    try {
+      if (!user) {
+        await signInWithGoogle();
+        return;
+      }
+      await startFreeTrial();
+    } catch (err) {
+      setTrialError(err instanceof Error ? err.message : 'Unable to start 24-hour free trial.');
+    } finally {
+      setTrialBusy(false);
+    }
+  };
+
   const handleLoadSampleData = async () => {
     setVaultError(null);
     setWorkerError(null);
@@ -161,7 +198,6 @@ export const WorkspacePage: React.FC = () => {
       setLocalDocs(SAMPLE_VAULT_DOCS);
     }
 
-    // Populate sample questions if questionnaire is currently empty
     if (activeQuestions.length === 0) {
       setParsedQuestions([]);
       setUploadedFileName(null);
@@ -313,6 +349,12 @@ export const WorkspacePage: React.FC = () => {
 
   const handleRunWorker = async () => {
     setWorkerError(null);
+    if (!hasProAccess) {
+      setWorkerError(
+        'Start your 24-hour Google-verified free trial or upgrade with PayPal to run the Gemini 2.5 Pro Questionnaire Auto-Filler.'
+      );
+      return;
+    }
     if (vaultDocs.length === 0) {
       setWorkerError('Add at least one policy document to your Knowledge Vault (or click "Load Sample Data") first.');
       return;
@@ -370,7 +412,7 @@ export const WorkspacePage: React.FC = () => {
   };
 
   const handleExportXlsx = () => {
-    if (answers.length === 0) return;
+    if (answers.length === 0 || !hasProAccess) return;
     const rows = answers.map((a) => ({
       'Question ID': a.question_id,
       'Original Question': a.original_question,
@@ -462,6 +504,92 @@ export const WorkspacePage: React.FC = () => {
               {needsReviewCount}
             </div>
           </div>
+        </div>
+      </section>
+
+      {/* 24-Hour Free Trial & Subscription Access Bar */}
+      <section className="rounded-xl bg-[#111827] border border-slate-800 px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex items-start sm:items-center gap-3">
+          {hasProAccess ? (
+            <Clock className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5 sm:mt-0" />
+          ) : (
+            <Lock className="w-5 h-5 text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+          )}
+          <div className="space-y-0.5">
+            {hasPaidAccess ? (
+              <>
+                <div className="text-sm font-semibold text-white capitalize">
+                  {profile?.plan} Plan Active &mdash; Paid Features Unlocked
+                </div>
+                <p className="text-xs text-slate-400">
+                  Full Gemini 2.5 Pro compliance auto-fill, inline editing, and Excel export enabled.
+                </p>
+              </>
+            ) : trialStatus.isTrialActive ? (
+              <>
+                <div className="text-sm font-semibold text-white">
+                  24-Hour Free Trial Active &middot;{' '}
+                  <span className="font-mono tabular-nums text-emerald-400">
+                    {formatTrialRemaining(trialStatus.remainingMs)} remaining
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400">
+                  Trial anchored to your Google account and device fingerprint in Firestore. Upgrade anytime with PayPal.
+                </p>
+              </>
+            ) : trialStatus.isTrialExpired ? (
+              <>
+                <div className="text-sm font-semibold text-amber-300">
+                  24-Hour Free Trial Expired
+                </div>
+                <p className="text-xs text-slate-400">
+                  Upgrade with PayPal Checkout to unlock Gemini 2.5 Pro auto-fill and Excel export.
+                </p>
+              </>
+            ) : (
+              <>
+                <div className="text-sm font-semibold text-white">
+                  Unlock AI Questionnaire Auto-Fill &amp; Excel Export
+                </div>
+                <p className="text-xs text-slate-400">
+                  Sign in with Google to start a 24-hour free trial (1 per normalized email &amp; device) or upgrade with PayPal.
+                </p>
+              </>
+            )}
+            {trialError && (
+              <p className="text-xs text-rose-400 pt-1" role="alert">
+                {trialError}
+              </p>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {!hasPaidAccess && !trialStatus.hasClaimedTrial && (
+            <button
+              type="button"
+              onClick={() => void handleStartFreeTrial()}
+              disabled={trialBusy}
+              className="h-9 px-4 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              {trialBusy
+                ? 'Verifying eligibility...'
+                : !user
+                  ? 'Sign In with Google for 24h Trial'
+                  : !isGoogleUser
+                    ? 'Continue with Google for 24h Trial'
+                    : 'Start 24-Hour Free Trial'}
+            </button>
+          )}
+          {!hasPaidAccess && (
+            <button
+              type="button"
+              onClick={() => onOpenUpgrade('growth')}
+              className="h-9 px-4 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Upgrade with PayPal
+            </button>
+          )}
         </div>
       </section>
 
@@ -735,24 +863,35 @@ export const WorkspacePage: React.FC = () => {
             <span className="text-xs text-slate-400">
               Engine: Gemini 2.5 Pro · Strict JSON Schema + Page Citations
             </span>
-            <button
-              type="button"
-              onClick={() => void handleRunWorker()}
-              disabled={analyzing}
-              className="inline-flex items-center gap-2 h-10 px-5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-sm font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {analyzing ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  Analyzing with Gemini 2.5 Pro...
-                </>
-              ) : (
-                <>
-                  <Sparkles className="w-4 h-4" />
-                  Auto-Fill Questionnaire
-                </>
-              )}
-            </button>
+            {hasProAccess ? (
+              <button
+                type="button"
+                onClick={() => void handleRunWorker()}
+                disabled={analyzing}
+                className="inline-flex items-center gap-2 h-10 px-5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-sm font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {analyzing ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Analyzing with Gemini 2.5 Pro...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4" />
+                    Auto-Fill Questionnaire
+                  </>
+                )}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onOpenUpgrade('growth')}
+                className="inline-flex items-center gap-2 h-10 px-5 rounded-lg bg-blue-600 hover:bg-blue-500 text-sm font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Lock className="w-4 h-4" />
+                Unlock Auto-Fill (24h Trial or PayPal)
+              </button>
+            )}
           </div>
         </div>
       </section>
@@ -823,7 +962,7 @@ export const WorkspacePage: React.FC = () => {
             <button
               type="button"
               onClick={handleExportXlsx}
-              disabled={answers.length === 0}
+              disabled={answers.length === 0 || !hasProAccess}
               className="inline-flex items-center gap-2 h-9 px-4 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
@@ -848,7 +987,7 @@ export const WorkspacePage: React.FC = () => {
               No questionnaire responses generated yet
             </div>
             <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
-              Click Load Sample Data in the Knowledge Vault, then press Auto-Fill Questionnaire to inspect Gemini 2.5 Pro citations, confidence scores, and inline editing.
+              Start your 24-hour free trial or upgrade with PayPal, click Load Sample Data in the Knowledge Vault, and press Auto-Fill Questionnaire.
             </p>
           </div>
         ) : filteredAnswers.length === 0 ? (

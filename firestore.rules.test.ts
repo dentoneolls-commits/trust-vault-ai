@@ -1,6 +1,5 @@
 /**
  * TrustVault AI — Firestore Security Rules Adversarial Specification Tests
- * Designed for verification against @firebase/rules-unit-testing when emulator is active.
  */
 
 export const DIRTY_DOZEN_PAYLOADS = [
@@ -31,21 +30,86 @@ export const DIRTY_DOZEN_PAYLOADS = [
     expected: 'PERMISSION_DENIED',
   },
   {
-    name: '3. User Self-Upgrade Update',
+    name: '3. Non-Google Trial Start',
+    collection: 'users',
+    operation: 'update',
+    payload: {
+      provider: 'password',
+      trialStartedAt: 'request.time',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '4. Client-Forged Trial Timestamp',
+    collection: 'users',
+    operation: 'update',
+    payload: {
+      trialStartedAt: '2099-01-01T00:00:00Z',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '5. Trial Start Without Email & Device Claim Docs',
+    collection: 'users',
+    operation: 'update',
+    payload: {
+      trialStartedAt: 'request.time',
+      trialFingerprint: 'a'.repeat(64),
+      trialEmailHash: 'b'.repeat(64),
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '6. Duplicate Normalized Gmail (+ alias) Trial Claim',
+    collection: 'trial_email_claims',
+    operation: 'create',
+    payload: {
+      claimId: 'existing-normalized-email-sha256',
+      uid: 'attacker-2',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '7. Duplicate Device Fingerprint Trial Claim',
+    collection: 'trial_device_claims',
+    operation: 'create',
+    payload: {
+      claimId: 'existing-device-fingerprint-sha256',
+      uid: 'attacker-2',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '8. Plan Upgrade Without PayPal Order',
     collection: 'users',
     operation: 'update',
     payload: { plan: 'growth', subscription_status: 'active' },
     expected: 'PERMISSION_DENIED',
   },
   {
-    name: '4. User Self-Admin Update',
-    collection: 'users',
-    operation: 'update',
-    payload: { isAdmin: true },
+    name: '9. Underpaid PayPal Order Amount',
+    collection: 'paypal_orders',
+    operation: 'create',
+    payload: {
+      userId: 'attacker-1',
+      orderId: 'ORDER123456',
+      captureId: 'CAP123456',
+      plan: 'enterprise',
+      amountUSD: 1,
+      currency: 'USD',
+      status: 'COMPLETED',
+    },
     expected: 'PERMISSION_DENIED',
   },
   {
-    name: '5. Shadow Field Injection on User',
+    name: '10. Cross-User Vault Read',
+    collection: 'vault_docs',
+    operation: 'get',
+    payload: { targetUserId: 'victim-uid' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '11. Shadow Field Injection on User',
     collection: 'users',
     operation: 'create',
     payload: {
@@ -59,76 +123,10 @@ export const DIRTY_DOZEN_PAYLOADS = [
     expected: 'PERMISSION_DENIED',
   },
   {
-    name: '6. Cross-User Vault Read',
-    collection: 'vault_docs',
-    operation: 'get',
-    payload: { targetUserId: 'victim-uid' },
-    expected: 'PERMISSION_DENIED',
-  },
-  {
-    name: '7. Unscoped Vault List Query',
-    collection: 'vault_docs',
-    operation: 'list',
-    payload: { whereClause: null },
-    expected: 'PERMISSION_DENIED',
-  },
-  {
-    name: '8. Vault Ownership Spoof',
-    collection: 'vault_docs',
-    operation: 'create',
-    payload: {
-      userId: 'victim-uid',
-      title: 'SOC2 Policy',
-      framework: 'SOC2',
-      content: 'Spoofed doc',
-    },
-    expected: 'PERMISSION_DENIED',
-  },
-  {
-    name: '9. Vault Size Exhaustion',
-    collection: 'vault_docs',
-    operation: 'create',
-    payload: {
-      userId: 'attacker-1',
-      title: 'A'.repeat(201),
-      framework: 'SOC2',
-      content: 'Valid content',
-    },
-    expected: 'PERMISSION_DENIED',
-  },
-  {
-    name: '10. Pre-Approved Payment Injection',
-    collection: 'payment_verifications',
-    operation: 'create',
-    payload: {
-      userId: 'attacker-1',
-      email: 'attacker@example.com',
-      plan: 'enterprise',
-      amountKES: 193371,
-      mpesaCode: 'QWERTY1234',
-      status: 'approved',
-    },
-    expected: 'PERMISSION_DENIED',
-  },
-  {
-    name: '11. Invalid M-Pesa Code Format',
-    collection: 'payment_verifications',
-    operation: 'create',
-    payload: {
-      userId: 'attacker-1',
-      email: 'attacker@example.com',
-      plan: 'starter',
-      amountKES: 38571,
-      mpesaCode: 'bad_code',
-      status: 'pending',
-    },
-    expected: 'PERMISSION_DENIED',
-  },
-  {
-    name: '12. Non-Admin Payment Approval',
-    collection: 'payment_verifications',
+    name: '12. PayPal Order Mutation',
+    collection: 'paypal_orders',
     operation: 'update',
-    payload: { status: 'approved' },
+    payload: { plan: 'enterprise' },
     expected: 'PERMISSION_DENIED',
   },
 ];

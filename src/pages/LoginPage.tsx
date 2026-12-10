@@ -94,7 +94,7 @@ export const LoginPage: React.FC = () => {
             {mode === 'signin' ? 'Sign in to your workspace' : 'Create a compliance account'}
           </h1>
           <p className="text-xs text-slate-400 leading-relaxed">
-            Sync your SOC 2, ISO 27001, and GDPR Knowledge Vault policies and submit M-Pesa plan upgrades.
+            Sign in with Google to unlock your 24-hour free trial, sync Knowledge Vault policies, or upgrade with PayPal.
           </p>
         </div>
 
