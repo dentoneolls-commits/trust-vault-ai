@@ -38,6 +38,8 @@ interface WorkspacePageProps {
 export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) => {
   const {
     user,
+    isSignedIn,
+    activeAccountEmail,
     profile,
     trialStatus,
     hasPaidAccess,
@@ -145,7 +147,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
 
   const handleStartFreeTrial = async () => {
     setTrialError(null);
-    if (!user) {
+    if (!isSignedIn) {
       onOpenUpgrade('growth');
       return;
     }
@@ -561,7 +563,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
                   </span>
                 </div>
                 <p className="text-xs text-slate-400">
-                  Trial anchored to your Supabase account and device fingerprint. Upgrade anytime with PayPal.
+                  Full SecurityFill access enabled{activeAccountEmail ? ` for ${activeAccountEmail}` : ''}. Upgrade anytime with PayPal.
                 </p>
               </>
             ) : trialStatus.isTrialExpired ? (
@@ -579,7 +581,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
                   Unlock SecurityFill AI Auto-Fill &amp; Excel Export
                 </div>
                 <p className="text-xs text-slate-400">
-                  Create an account to start your 24-hour free trial (1 per normalized email &amp; device) or upgrade with PayPal.
+                  Sign up once for your 24-hour free trial, or upgrade directly with PayPal Checkout.
                 </p>
               </>
             )}

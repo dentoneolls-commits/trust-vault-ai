@@ -18,7 +18,7 @@ export const PricingPage: React.FC<PricingPageProps> = ({
   onSelectPlan,
 }) => {
   const {
-    user,
+    isSignedIn,
     trialStatus,
     hasPaidAccess,
     startFreeTrial,
@@ -31,7 +31,7 @@ export const PricingPage: React.FC<PricingPageProps> = ({
 
   const handleTrialAction = async () => {
     setTrialError(null);
-    if (!user) {
+    if (!isSignedIn) {
       onSelectPlan(checkoutPlan);
       return;
     }
@@ -90,7 +90,7 @@ export const PricingPage: React.FC<PricingPageProps> = ({
                   : 'Evaluate SecurityFill free for 24 hours'}
             </h2>
             <p className="text-xs text-slate-400 max-w-2xl leading-relaxed">
-              Trial eligibility is anchored to your Supabase account with normalized email verification (blocking + aliases) and device fingerprint checks.
+              Trial eligibility is anchored to your account with normalized email verification (blocking + aliases) and device fingerprint checks.
             </p>
             {trialError && (
               <p className="text-xs text-rose-400 pt-1" role="alert">
@@ -108,7 +108,7 @@ export const PricingPage: React.FC<PricingPageProps> = ({
             >
               {trialBusy
                 ? 'Checking...'
-                : !user
+                : !isSignedIn
                   ? 'Start 24-Hour Free Trial'
                   : 'Activate 24-Hour Free Trial'}
             </button>

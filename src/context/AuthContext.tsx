@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
-import { isMissingTableError, supabase, SUPABASE_ANON_KEY, SUPABASE_URL } from '../lib/supabase';
+import { isMissingTableError, supabase } from '../lib/supabase';
 import {
   getBrowserFingerprint,
   getTrialStatus,
@@ -10,6 +10,33 @@ import {
 import type { PaidPlanId, PlanId, SubscriptionStatus, TrialStatus, UserProfile } from '../types';
 
 const BOOTSTRAP_ADMIN_EMAIL = 'dentoneolls@gmail.com';
+const FALLBACK_SESSION_KEY = 'securityfill_trial_session';
+const FALLBACK_LOCK_KEY = 'securityfill_trial_lock';
+const PAID_SESSION_KEY = 'securityfill_paid_session';
+const ENTERED_EMAIL_KEY = 'securityfill_entered_email';
+
+interface FallbackTrialSession {
+  uid: string;
+  email: string;
+  normalizedEmail: string;
+  trialStartedAt: string;
+  trialFingerprint: string;
+  trialEmailHash: string;
+}
+
+interface FallbackTrialLock {
+  trialStartedAt: string;
+  normalizedEmail: string;
+  trialFingerprint: string;
+}
+
+interface DirectPaidSession {
+  uid: string;
+  email: string;
+  plan: PaidPlanId;
+  orderId: string;
+  updatedAt: string;
+}
 
 interface PayPalUnlockInput {
   orderId: string;
@@ -20,7 +47,8 @@ interface PayPalUnlockInput {
 }
 
 interface SignUpResult {
-  needsEmailConfirmation: boolean;
+  enteredImmediately: boolean;
+  viaFallback: boolean;
 }
 
 interface AuthContextValue {
@@ -28,15 +56,13 @@ interface AuthContextValue {
   session: Session | null;
   profile: UserProfile | null;
   loading: boolean;
+  isSignedIn: boolean;
+  activeAccountEmail: string | null;
   isAdmin: boolean;
-  googleProviderEnabled: boolean;
   trialStatus: TrialStatus;
   hasPaidAccess: boolean;
   hasProAccess: boolean;
-  signInWithGoogle: () => Promise<void>;
-  signInWithEmail: (email: string, password: string) => Promise<void>;
-  signUpWithEmail: (email: string, password: string) => Promise<SignUpResult>;
-  resendVerificationEmail: (email: string) => Promise<void>;
+  signUpOrContinueWithEmail: (email: string, password: string) => Promise<SignUpResult>;
   startFreeTrial: () => Promise<void>;
   unlockPaidPlanFromPayPal: (input: PayPalUnlockInput) => Promise<void>;
   getAccessToken: () => Promise<string | null>;
@@ -45,7 +71,33 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
-function buildFallbackProfile(supaUser: User): UserProfile {
+function readStoredJson<T>(key: string): T | null {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredJson(key: string, value: unknown): void {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function removeStoredKey(key: string): void {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function buildFallbackProfileFromUser(supaUser: User): UserProfile {
   const meta = (supaUser.user_metadata || {}) as Record<string, unknown>;
   const rawPlan = typeof meta.plan === 'string' ? meta.plan : 'free';
   const plan: PlanId =
@@ -54,6 +106,18 @@ function buildFallbackProfile(supaUser: User): UserProfile {
   const subscription_status: SubscriptionStatus =
     rawSub === 'active' || rawSub === 'cancelled' ? rawSub : 'inactive';
 
+  let savedEmail = '';
+  try {
+    savedEmail = window.localStorage.getItem(ENTERED_EMAIL_KEY) || '';
+  } catch {
+    savedEmail = '';
+  }
+
+  const effectiveEmail =
+    supaUser.email ||
+    (typeof meta.entered_email === 'string' ? meta.entered_email : '') ||
+    savedEmail;
+
   const trialStartedAt =
     typeof meta.trial_started_at === 'string' && meta.trial_started_at
       ? meta.trial_started_at
@@ -61,7 +125,7 @@ function buildFallbackProfile(supaUser: User): UserProfile {
 
   return {
     uid: supaUser.id,
-    email: supaUser.email || '',
+    email: effectiveEmail,
     displayName:
       typeof meta.full_name === 'string'
         ? meta.full_name
@@ -70,7 +134,7 @@ function buildFallbackProfile(supaUser: User): UserProfile {
           : '',
     plan,
     subscription_status,
-    isAdmin: supaUser.email === BOOTSTRAP_ADMIN_EMAIL || meta.is_admin === true,
+    isAdmin: effectiveEmail === BOOTSTRAP_ADMIN_EMAIL || meta.is_admin === true,
     trialStartedAt,
     trialFingerprint:
       typeof meta.trial_fingerprint === 'string' ? meta.trial_fingerprint : undefined,
@@ -79,8 +143,8 @@ function buildFallbackProfile(supaUser: User): UserProfile {
     normalizedEmail:
       typeof meta.normalized_email === 'string'
         ? meta.normalized_email
-        : supaUser.email
-          ? normalizeEmail(supaUser.email)
+        : effectiveEmail
+          ? normalizeEmail(effectiveEmail)
           : undefined,
     lastPaymentOrderId:
       typeof meta.last_payment_order_id === 'string' ? meta.last_payment_order_id : undefined,
@@ -88,32 +152,59 @@ function buildFallbackProfile(supaUser: User): UserProfile {
   };
 }
 
+function buildProfileFromLocalState(
+  localTrial: FallbackTrialSession | null,
+  directPaid: DirectPaidSession | null
+): UserProfile | null {
+  if (!localTrial && !directPaid) return null;
+  return {
+    uid: localTrial?.uid || directPaid?.uid || 'guest-paid',
+    email: localTrial?.email || directPaid?.email || '',
+    displayName: (localTrial?.email || directPaid?.email || 'Pro User').split('@')[0],
+    plan: directPaid ? directPaid.plan : 'free',
+    subscription_status: directPaid ? 'active' : 'inactive',
+    isAdmin: false,
+    trialStartedAt: localTrial?.trialStartedAt || null,
+    trialFingerprint: localTrial?.trialFingerprint,
+    trialEmailHash: localTrial?.trialEmailHash,
+    normalizedEmail: localTrial?.normalizedEmail,
+    lastPaymentOrderId: directPaid?.orderId,
+    createdAt: localTrial?.trialStartedAt || directPaid?.updatedAt || null,
+    updatedAt: directPaid?.updatedAt,
+  };
+}
+
+function isRateLimitOrPendingConfirmationError(message: string, status?: number): boolean {
+  const lower = message.toLowerCase();
+  return (
+    status === 429 ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests') ||
+    lower.includes('email rate limit') ||
+    lower.includes('over_email_send_rate_limit') ||
+    lower.includes('email not confirmed') ||
+    lower.includes('confirmation') ||
+    lower.includes('sending recovery email') ||
+    lower.includes('error sending confirmation')
+  );
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [session, setSession] = useState<Session | null>(null);
   const [user, setUser] = useState<User | null>(null);
-  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [fallbackTrial, setFallbackTrial] = useState<FallbackTrialSession | null>(() =>
+    readStoredJson<FallbackTrialSession>(FALLBACK_SESSION_KEY)
+  );
+  const [directPaid, setDirectPaid] = useState<DirectPaidSession | null>(() =>
+    readStoredJson<DirectPaidSession>(PAID_SESSION_KEY)
+  );
+  const [profile, setProfile] = useState<UserProfile | null>(() => {
+    const storedTrial = readStoredJson<FallbackTrialSession>(FALLBACK_SESSION_KEY);
+    const storedPaid = readStoredJson<DirectPaidSession>(PAID_SESSION_KEY);
+    return buildProfileFromLocalState(storedTrial, storedPaid);
+  });
   const [loading, setLoading] = useState(true);
-  const [googleProviderEnabled, setGoogleProviderEnabled] = useState(true);
   const [nowMs, setNowMs] = useState(() => Date.now());
-
-  // Check Supabase public auth settings quietly so we know if Google OAuth is enabled
-  useEffect(() => {
-    let cancelled = false;
-    fetch(`${SUPABASE_URL}/auth/v1/settings`, {
-      headers: { apikey: SUPABASE_ANON_KEY },
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { external?: { google?: boolean } } | null) => {
-        if (!cancelled && data?.external && typeof data.external.google === 'boolean') {
-          setGoogleProviderEnabled(data.external.google);
-        }
-      })
-      .catch(() => undefined);
-
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   // Refresh countdown clock every 30s while a 24-hour trial is active
   useEffect(() => {
@@ -124,113 +215,133 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => window.clearInterval(timer);
   }, [profile?.trialStartedAt]);
 
-  const syncProfileFromSupabase = useCallback(async (supaUser: User): Promise<UserProfile> => {
-    const fallback = buildFallbackProfile(supaUser);
+  const syncProfileFromSupabase = useCallback(
+    async (supaUser: User, paidOverride?: DirectPaidSession | null): Promise<UserProfile> => {
+      const fallback = buildFallbackProfileFromUser(supaUser);
+      const effectivePaid = paidOverride ?? readStoredJson<DirectPaidSession>(PAID_SESSION_KEY);
 
-    try {
-      const { data: existingRow, error: selectErr } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('id', supaUser.id)
-        .maybeSingle();
+      try {
+        const { data: existingRow, error: selectErr } = await supabase
+          .from('profiles')
+          .select('*')
+          .eq('id', supaUser.id)
+          .maybeSingle();
 
-      if (selectErr) {
-        if (!isMissingTableError(selectErr)) {
-          console.warn('Supabase profiles lookup warning:', selectErr.message);
+        if (selectErr) {
+          if (!isMissingTableError(selectErr)) {
+            console.warn('Supabase profiles lookup warning:', selectErr.message);
+          }
+          if (effectivePaid) {
+            return {
+              ...fallback,
+              plan: effectivePaid.plan,
+              subscription_status: 'active',
+              lastPaymentOrderId: effectivePaid.orderId,
+            };
+          }
+          return fallback;
         }
-        return fallback;
-      }
 
-      if (existingRow) {
-        const row = existingRow as Record<string, unknown>;
-        const rowPlan = typeof row.plan === 'string' ? row.plan : fallback.plan;
-        const plan: PlanId =
-          rowPlan === 'starter' || rowPlan === 'growth' || rowPlan === 'enterprise'
-            ? rowPlan
-            : fallback.plan;
-        const rowSub =
-          typeof row.subscription_status === 'string'
-            ? row.subscription_status
-            : fallback.subscription_status;
-        const subscription_status: SubscriptionStatus =
-          rowSub === 'active' || rowSub === 'cancelled' ? rowSub : fallback.subscription_status;
+        if (existingRow) {
+          const row = existingRow as Record<string, unknown>;
+          const rowPlan = typeof row.plan === 'string' ? row.plan : fallback.plan;
+          const plan: PlanId = effectivePaid
+            ? effectivePaid.plan
+            : rowPlan === 'starter' || rowPlan === 'growth' || rowPlan === 'enterprise'
+              ? rowPlan
+              : fallback.plan;
+          const rowSub =
+            typeof row.subscription_status === 'string'
+              ? row.subscription_status
+              : fallback.subscription_status;
+          const subscription_status: SubscriptionStatus = effectivePaid
+            ? 'active'
+            : rowSub === 'active' || rowSub === 'cancelled'
+              ? rowSub
+              : fallback.subscription_status;
+
+          const rowEmail = (typeof row.email === 'string' && row.email) || fallback.email;
+
+          return {
+            uid: supaUser.id,
+            email: rowEmail,
+            displayName:
+              (typeof row.display_name === 'string' && row.display_name) || fallback.displayName,
+            plan,
+            subscription_status,
+            isAdmin:
+              rowEmail === BOOTSTRAP_ADMIN_EMAIL ||
+              row.is_admin === true ||
+              fallback.isAdmin,
+            trialStartedAt:
+              (typeof row.trial_started_at === 'string' && row.trial_started_at) ||
+              fallback.trialStartedAt,
+            trialFingerprint:
+              (typeof row.trial_fingerprint === 'string' && row.trial_fingerprint) ||
+              fallback.trialFingerprint,
+            trialEmailHash:
+              (typeof row.trial_email_hash === 'string' && row.trial_email_hash) ||
+              fallback.trialEmailHash,
+            normalizedEmail:
+              (typeof row.normalized_email === 'string' && row.normalized_email) ||
+              fallback.normalizedEmail,
+            lastPaymentOrderId:
+              effectivePaid?.orderId ||
+              (typeof row.last_payment_order_id === 'string' && row.last_payment_order_id) ||
+              fallback.lastPaymentOrderId,
+            createdAt:
+              (typeof row.created_at === 'string' && row.created_at) || fallback.createdAt,
+            updatedAt: typeof row.updated_at === 'string' ? row.updated_at : undefined,
+          };
+        }
+
+        const rawEmail = fallback.email || '';
+        const normalizedEmail = rawEmail ? normalizeEmail(rawEmail).slice(0, 254) : '';
+        const trialEmailHash = normalizedEmail ? await sha256Hex(normalizedEmail) : undefined;
+        const { fingerprintHash } = await getBrowserFingerprint().catch(() => ({
+          fingerprintHash: undefined,
+        }));
+        const trialStartedAt =
+          typeof fallback.trialStartedAt === 'string'
+            ? fallback.trialStartedAt
+            : supaUser.created_at || new Date().toISOString();
+
+        const { error: upsertErr } = await supabase.from('profiles').upsert(
+          {
+            id: supaUser.id,
+            email: rawEmail.slice(0, 254),
+            display_name: (fallback.displayName || '').slice(0, 120),
+            plan: effectivePaid ? effectivePaid.plan : fallback.plan,
+            subscription_status: effectivePaid ? 'active' : fallback.subscription_status,
+            is_admin: rawEmail === BOOTSTRAP_ADMIN_EMAIL,
+            trial_started_at: trialStartedAt,
+            normalized_email: normalizedEmail || null,
+            trial_email_hash: trialEmailHash || null,
+            trial_fingerprint: fingerprintHash || null,
+          },
+          { onConflict: 'id' }
+        );
+
+        if (upsertErr && !isMissingTableError(upsertErr)) {
+          console.warn('Supabase profiles upsert warning:', upsertErr.message);
+        }
 
         return {
-          uid: supaUser.id,
-          email: (typeof row.email === 'string' && row.email) || fallback.email,
-          displayName:
-            (typeof row.display_name === 'string' && row.display_name) || fallback.displayName,
-          plan,
-          subscription_status,
-          isAdmin:
-            supaUser.email === BOOTSTRAP_ADMIN_EMAIL ||
-            row.is_admin === true ||
-            fallback.isAdmin,
-          trialStartedAt:
-            (typeof row.trial_started_at === 'string' && row.trial_started_at) ||
-            fallback.trialStartedAt,
-          trialFingerprint:
-            (typeof row.trial_fingerprint === 'string' && row.trial_fingerprint) ||
-            fallback.trialFingerprint,
-          trialEmailHash:
-            (typeof row.trial_email_hash === 'string' && row.trial_email_hash) ||
-            fallback.trialEmailHash,
-          normalizedEmail:
-            (typeof row.normalized_email === 'string' && row.normalized_email) ||
-            fallback.normalizedEmail,
-          lastPaymentOrderId:
-            (typeof row.last_payment_order_id === 'string' && row.last_payment_order_id) ||
-            fallback.lastPaymentOrderId,
-          createdAt:
-            (typeof row.created_at === 'string' && row.created_at) || fallback.createdAt,
-          updatedAt:
-            typeof row.updated_at === 'string' ? row.updated_at : undefined,
+          ...fallback,
+          plan: effectivePaid ? effectivePaid.plan : fallback.plan,
+          subscription_status: effectivePaid ? 'active' : fallback.subscription_status,
+          lastPaymentOrderId: effectivePaid?.orderId || fallback.lastPaymentOrderId,
+          trialStartedAt,
+          normalizedEmail: normalizedEmail || fallback.normalizedEmail,
+          trialEmailHash: trialEmailHash || fallback.trialEmailHash,
+          trialFingerprint: fingerprintHash || fallback.trialFingerprint,
         };
+      } catch {
+        return fallback;
       }
-
-      // Row missing in profiles table: safely attempt to insert initial profile
-      const rawEmail = supaUser.email || '';
-      const normalizedEmail = rawEmail ? normalizeEmail(rawEmail).slice(0, 254) : '';
-      const trialEmailHash = normalizedEmail ? await sha256Hex(normalizedEmail) : undefined;
-      const { fingerprintHash } = await getBrowserFingerprint().catch(() => ({
-        fingerprintHash: undefined,
-      }));
-      const trialStartedAt =
-        typeof fallback.trialStartedAt === 'string'
-          ? fallback.trialStartedAt
-          : supaUser.created_at || new Date().toISOString();
-
-      const { error: upsertErr } = await supabase.from('profiles').upsert(
-        {
-          id: supaUser.id,
-          email: rawEmail.slice(0, 254),
-          display_name: (fallback.displayName || '').slice(0, 120),
-          plan: fallback.plan,
-          subscription_status: fallback.subscription_status,
-          is_admin: supaUser.email === BOOTSTRAP_ADMIN_EMAIL,
-          trial_started_at: trialStartedAt,
-          normalized_email: normalizedEmail || null,
-          trial_email_hash: trialEmailHash || null,
-          trial_fingerprint: fingerprintHash || null,
-        },
-        { onConflict: 'id' }
-      );
-
-      if (upsertErr && !isMissingTableError(upsertErr)) {
-        console.warn('Supabase profiles upsert warning:', upsertErr.message);
-      }
-
-      return {
-        ...fallback,
-        trialStartedAt,
-        normalizedEmail: normalizedEmail || fallback.normalizedEmail,
-        trialEmailHash: trialEmailHash || fallback.trialEmailHash,
-        trialFingerprint: fingerprintHash || fallback.trialFingerprint,
-      };
-    } catch {
-      return fallback;
-    }
-  }, []);
+    },
+    []
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -241,18 +352,35 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const nextUser = nextSession?.user ?? null;
       setUser(nextUser);
 
+      const storedPaid = readStoredJson<DirectPaidSession>(PAID_SESSION_KEY);
+      if (mounted) setDirectPaid(storedPaid);
+
       if (!nextUser) {
-        setProfile(null);
+        const storedLocal = readStoredJson<FallbackTrialSession>(FALLBACK_SESSION_KEY);
+        setFallbackTrial(storedLocal);
+        setProfile(buildProfileFromLocalState(storedLocal, storedPaid));
+        setNowMs(Date.now());
         setLoading(false);
         return;
       }
 
-      const immediateProfile = buildFallbackProfile(nextUser);
-      setProfile(immediateProfile);
+      removeStoredKey(FALLBACK_SESSION_KEY);
+      setFallbackTrial(null);
+      const immediateProfile = buildFallbackProfileFromUser(nextUser);
+      setProfile(
+        storedPaid
+          ? {
+              ...immediateProfile,
+              plan: storedPaid.plan,
+              subscription_status: 'active',
+              lastPaymentOrderId: storedPaid.orderId,
+            }
+          : immediateProfile
+      );
       setNowMs(Date.now());
       setLoading(false);
 
-      const synced = await syncProfileFromSupabase(nextUser);
+      const synced = await syncProfileFromSupabase(nextUser, storedPaid);
       if (mounted) {
         setProfile(synced);
         setNowMs(Date.now());
@@ -380,118 +508,229 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     []
   );
 
-  const signInWithGoogle = async () => {
-    if (!googleProviderEnabled) {
-      throw new Error(
-        'Google Sign-In is currently unavailable. Please use Email & Password below to start your 24-hour free trial immediately.'
-      );
-    }
-
-    const { error } = await supabase.auth.signInWithOAuth({
-      provider: 'google',
-      options: {
-        redirectTo: window.location.origin,
-      },
-    });
-
-    if (error) {
-      const msg = error.message || '';
-      if (msg.toLowerCase().includes('unsupported provider') || msg.toLowerCase().includes('not enabled')) {
-        setGoogleProviderEnabled(false);
-        throw new Error(
-          'Google Sign-In is currently unavailable. Please use Email & Password below to start your 24-hour free trial immediately.'
-        );
+  const activateGracefulTrialFallback = useCallback(
+    async (
+      cleanEmail: string,
+      normalizedEmail: string,
+      trialEmailHash: string,
+      fingerprintHash: string,
+      userAgentSummary: string,
+      requestedStartedAt: string
+    ): Promise<SignUpResult> => {
+      try {
+        window.localStorage.setItem(ENTERED_EMAIL_KEY, cleanEmail);
+      } catch {
+        // Ignore storage errors
       }
-      throw new Error(msg || 'Google sign-in failed.');
-    }
-  };
 
-  const signInWithEmail = async (email: string, password: string) => {
-    const cleanEmail = email.trim();
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email: cleanEmail,
-      password,
-    });
-    if (error) {
-      throw new Error(error.message);
-    }
-    if (data.user) {
-      const synced = await syncProfileFromSupabase(data.user);
-      setProfile(synced);
+      const existingLock = readStoredJson<FallbackTrialLock>(FALLBACK_LOCK_KEY);
+      const effectiveStartedAt = existingLock?.trialStartedAt || requestedStartedAt;
+
+      if (!existingLock) {
+        writeStoredJson(FALLBACK_LOCK_KEY, {
+          trialStartedAt: effectiveStartedAt,
+          normalizedEmail,
+          trialFingerprint: fingerprintHash,
+        });
+      }
+
+      try {
+        const { data: anonData, error: anonErr } = await supabase.auth.signInAnonymously({
+          options: {
+            data: {
+              entered_email: cleanEmail,
+              plan: 'free',
+              subscription_status: 'inactive',
+              trial_started_at: effectiveStartedAt,
+              normalized_email: normalizedEmail,
+              trial_email_hash: trialEmailHash,
+              trial_fingerprint: fingerprintHash,
+            },
+          },
+        });
+
+        if (!anonErr && anonData.user && anonData.session) {
+          await recordAntiAbuseClaims(
+            anonData.user.id,
+            trialEmailHash,
+            fingerprintHash,
+            userAgentSummary
+          );
+          const synced = await syncProfileFromSupabase(anonData.user, directPaid);
+          setSession(anonData.session);
+          setUser(anonData.user);
+          setFallbackTrial(null);
+          removeStoredKey(FALLBACK_SESSION_KEY);
+          setProfile({
+            ...synced,
+            email: synced.email || cleanEmail,
+            trialStartedAt: effectiveStartedAt,
+          });
+          setNowMs(Date.now());
+          return { enteredImmediately: true, viaFallback: true };
+        }
+      } catch {
+        // Anonymous auth disabled; use local browser trial session
+      }
+
+      const localTrial: FallbackTrialSession = {
+        uid: `trial-${trialEmailHash.slice(0, 16)}`,
+        email: cleanEmail,
+        normalizedEmail,
+        trialStartedAt: effectiveStartedAt,
+        trialFingerprint: fingerprintHash,
+        trialEmailHash,
+      };
+      writeStoredJson(FALLBACK_SESSION_KEY, localTrial);
+      setFallbackTrial(localTrial);
+      setProfile(buildProfileFromLocalState(localTrial, directPaid));
       setNowMs(Date.now());
-    }
-  };
+      return { enteredImmediately: true, viaFallback: true };
+    },
+    [directPaid, recordAntiAbuseClaims, syncProfileFromSupabase]
+  );
 
-  const signUpWithEmail = async (email: string, password: string): Promise<SignUpResult> => {
+  // Single unified sign-up / access option: creates trial account or seamlessly signs in existing user
+  const signUpOrContinueWithEmail = async (
+    email: string,
+    password: string
+  ): Promise<SignUpResult> => {
     const cleanEmail = email.trim();
     const normalizedEmail = normalizeEmail(cleanEmail).slice(0, 254);
     const trialEmailHash = await sha256Hex(normalizedEmail);
     const { fingerprintHash, userAgentSummary } = await getBrowserFingerprint();
 
+    // First try password sign-in silently if they already signed up before (no confirmation emails or rate limits)
+    try {
+      const { data: existingLogin, error: loginErr } = await supabase.auth.signInWithPassword({
+        email: cleanEmail,
+        password,
+      });
+
+      if (!loginErr && existingLogin.user && existingLogin.session) {
+        removeStoredKey(FALLBACK_SESSION_KEY);
+        setFallbackTrial(null);
+        try {
+          window.localStorage.setItem(ENTERED_EMAIL_KEY, cleanEmail);
+        } catch {
+          // Ignore
+        }
+        const synced = await syncProfileFromSupabase(existingLogin.user, directPaid);
+        setProfile(synced);
+        setNowMs(Date.now());
+        return { enteredImmediately: true, viaFallback: false };
+      }
+
+      if (loginErr && isRateLimitOrPendingConfirmationError(loginErr.message)) {
+        return await activateGracefulTrialFallback(
+          cleanEmail,
+          normalizedEmail,
+          trialEmailHash,
+          fingerprintHash,
+          userAgentSummary,
+          new Date().toISOString()
+        );
+      }
+    } catch {
+      // Continue to signup flow
+    }
+
     await checkAntiAbuseClaims(normalizedEmail, trialEmailHash, fingerprintHash);
 
-    const trialStartedAt = new Date().toISOString();
-    const { data, error } = await supabase.auth.signUp({
-      email: cleanEmail,
-      password,
-      options: {
-        emailRedirectTo: window.location.origin,
-        data: {
-          plan: 'free',
-          subscription_status: 'inactive',
-          trial_started_at: trialStartedAt,
-          normalized_email: normalizedEmail,
-          trial_email_hash: trialEmailHash,
-          trial_fingerprint: fingerprintHash,
+    const existingLock = readStoredJson<FallbackTrialLock>(FALLBACK_LOCK_KEY);
+    const trialStartedAt = existingLock?.trialStartedAt || new Date().toISOString();
+
+    try {
+      const { data, error } = await supabase.auth.signUp({
+        email: cleanEmail,
+        password,
+        options: {
+          emailRedirectTo: window.location.origin,
+          data: {
+            plan: 'free',
+            subscription_status: 'inactive',
+            trial_started_at: trialStartedAt,
+            normalized_email: normalizedEmail,
+            trial_email_hash: trialEmailHash,
+            trial_fingerprint: fingerprintHash,
+          },
         },
-      },
-    });
+      });
 
-    if (error) {
-      throw new Error(error.message);
-    }
+      if (error) {
+        const errStatus = (error as { status?: number }).status;
+        if (isRateLimitOrPendingConfirmationError(error.message, errStatus)) {
+          return await activateGracefulTrialFallback(
+            cleanEmail,
+            normalizedEmail,
+            trialEmailHash,
+            fingerprintHash,
+            userAgentSummary,
+            trialStartedAt
+          );
+        }
+        if (error.message.toLowerCase().includes('already registered')) {
+          throw new Error('Incorrect password for this existing email address.');
+        }
+        throw new Error(error.message);
+      }
 
-    if (data.user && data.session) {
-      await recordAntiAbuseClaims(data.user.id, trialEmailHash, fingerprintHash, userAgentSummary);
-      const synced = await syncProfileFromSupabase(data.user);
-      setProfile(synced);
-      setNowMs(Date.now());
-      return { needsEmailConfirmation: false };
-    }
+      if (data.user && data.session) {
+        await recordAntiAbuseClaims(data.user.id, trialEmailHash, fingerprintHash, userAgentSummary);
+        const synced = await syncProfileFromSupabase(data.user, directPaid);
+        setProfile(synced);
+        setNowMs(Date.now());
+        return { enteredImmediately: true, viaFallback: false };
+      }
 
-    return { needsEmailConfirmation: true };
-  };
-
-  const resendVerificationEmail = async (email: string) => {
-    const cleanEmail = email.trim();
-    if (!cleanEmail) return;
-    const { error } = await supabase.auth.resend({
-      type: 'signup',
-      email: cleanEmail,
-      options: { emailRedirectTo: window.location.origin },
-    });
-    if (error) {
-      throw new Error(error.message);
+      return await activateGracefulTrialFallback(
+        cleanEmail,
+        normalizedEmail,
+        trialEmailHash,
+        fingerprintHash,
+        userAgentSummary,
+        trialStartedAt
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isRateLimitOrPendingConfirmationError(msg)) {
+        return await activateGracefulTrialFallback(
+          cleanEmail,
+          normalizedEmail,
+          trialEmailHash,
+          fingerprintHash,
+          userAgentSummary,
+          trialStartedAt
+        );
+      }
+      throw err;
     }
   };
 
   const startFreeTrial = async () => {
-    if (!user) {
-      throw new Error('Create a free account or sign in to start your 24-hour free trial.');
+    if (!user && !fallbackTrial) {
+      throw new Error('Enter your email and password to start your 24-hour free trial.');
     }
 
-    const rawEmail = user.email || '';
+    if (!user && fallbackTrial) {
+      setProfile(buildProfileFromLocalState(fallbackTrial, directPaid));
+      setNowMs(Date.now());
+      return;
+    }
+
+    const activeUser = user!;
+    const rawEmail = activeUser.email || profile?.email || '';
     const normalizedEmail = rawEmail ? normalizeEmail(rawEmail).slice(0, 254) : '';
     const trialEmailHash = normalizedEmail ? await sha256Hex(normalizedEmail) : '';
     const { fingerprintHash, userAgentSummary } = await getBrowserFingerprint();
 
     if (normalizedEmail && trialEmailHash) {
-      await checkAntiAbuseClaims(normalizedEmail, trialEmailHash, fingerprintHash, user.id);
+      await checkAntiAbuseClaims(normalizedEmail, trialEmailHash, fingerprintHash, activeUser.id);
     }
 
     const trialStartedAt =
       (typeof profile?.trialStartedAt === 'string' && profile.trialStartedAt) ||
-      user.created_at ||
+      activeUser.created_at ||
       new Date().toISOString();
 
     try {
@@ -504,17 +743,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         },
       });
     } catch {
-      // Auth metadata update best-effort
+      // Best effort
     }
 
     if (trialEmailHash) {
-      await recordAntiAbuseClaims(user.id, trialEmailHash, fingerprintHash, userAgentSummary);
+      await recordAntiAbuseClaims(activeUser.id, trialEmailHash, fingerprintHash, userAgentSummary);
     }
 
     try {
       await supabase.from('profiles').upsert(
         {
-          id: user.id,
+          id: activeUser.id,
           email: rawEmail.slice(0, 254),
           plan: profile?.plan || 'free',
           subscription_status: profile?.subscription_status || 'inactive',
@@ -526,11 +765,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         { onConflict: 'id' }
       );
     } catch {
-      // Safe fallback when profiles table does not exist yet
+      // Missing table resilience
     }
 
     setProfile((prev) => ({
-      ...(prev || buildFallbackProfile(user)),
+      ...(prev || buildFallbackProfileFromUser(activeUser)),
       trialStartedAt,
       normalizedEmail: normalizedEmail || prev?.normalizedEmail,
       trialEmailHash: trialEmailHash || prev?.trialEmailHash,
@@ -546,66 +785,80 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     amountUSD,
     payerEmail,
   }: PayPalUnlockInput) => {
-    if (!user) {
-      throw new Error('Sign in is required to record your PayPal payment.');
-    }
-
     const cleanOrderId = orderId.trim().slice(0, 128);
     const cleanCaptureId = captureId.trim().slice(0, 128);
     const nowIso = new Date().toISOString();
 
-    // Persist active plan directly in Supabase Auth user metadata (always available)
-    const { error: authUpdateErr } = await supabase.auth.updateUser({
-      data: {
-        plan,
-        subscription_status: 'active',
-        last_payment_order_id: cleanOrderId,
-      },
-    });
-    if (authUpdateErr) {
-      console.warn('Supabase auth metadata update warning:', authUpdateErr.message);
-    }
+    const paidRecord: DirectPaidSession = {
+      uid: user?.id || fallbackTrial?.uid || `paypal-${cleanOrderId.slice(0, 12)}`,
+      email: (user?.email || profile?.email || payerEmail || '').slice(0, 254),
+      plan,
+      orderId: cleanOrderId,
+      updatedAt: nowIso,
+    };
+    writeStoredJson(PAID_SESSION_KEY, paidRecord);
+    setDirectPaid(paidRecord);
 
-    // Safely sync to Supabase profiles & paypal_orders tables when present
-    try {
-      await supabase.from('paypal_orders').upsert(
-        {
-          id: cleanOrderId,
-          user_id: user.id,
-          email: (user.email || profile?.email || '').slice(0, 254),
-          order_id: cleanOrderId,
-          capture_id: cleanCaptureId,
-          plan,
-          amount_usd: amountUSD,
-          currency: 'USD',
-          status: 'COMPLETED',
-          payer_email: payerEmail.slice(0, 254),
-          created_at: nowIso,
-        },
-        { onConflict: 'id' }
-      );
-    } catch {
-      // Missing paypal_orders table should never block paid unlock
-    }
+    if (user) {
+      try {
+        await supabase.auth.updateUser({
+          data: {
+            plan,
+            subscription_status: 'active',
+            last_payment_order_id: cleanOrderId,
+          },
+        });
+      } catch {
+        // Ignore metadata failure
+      }
 
-    try {
-      await supabase.from('profiles').upsert(
-        {
-          id: user.id,
-          email: (user.email || profile?.email || '').slice(0, 254),
-          plan,
-          subscription_status: 'active',
-          last_payment_order_id: cleanOrderId,
-          updated_at: nowIso,
-        },
-        { onConflict: 'id' }
-      );
-    } catch {
-      // Missing profiles table should never block paid unlock
+      try {
+        await supabase.from('paypal_orders').upsert(
+          {
+            id: cleanOrderId,
+            user_id: user.id,
+            email: paidRecord.email,
+            order_id: cleanOrderId,
+            capture_id: cleanCaptureId,
+            plan,
+            amount_usd: amountUSD,
+            currency: 'USD',
+            status: 'COMPLETED',
+            payer_email: payerEmail.slice(0, 254),
+            created_at: nowIso,
+          },
+          { onConflict: 'id' }
+        );
+      } catch {
+        // Missing paypal_orders table should never block paid unlock
+      }
+
+      try {
+        await supabase.from('profiles').upsert(
+          {
+            id: user.id,
+            email: paidRecord.email,
+            plan,
+            subscription_status: 'active',
+            last_payment_order_id: cleanOrderId,
+            updated_at: nowIso,
+          },
+          { onConflict: 'id' }
+        );
+      } catch {
+        // Missing profiles table should never block paid unlock
+      }
     }
 
     setProfile((prev) => ({
-      ...(prev || buildFallbackProfile(user)),
+      ...(prev ||
+        buildProfileFromLocalState(fallbackTrial, paidRecord) || {
+          uid: paidRecord.uid,
+          email: paidRecord.email,
+          plan,
+          subscription_status: 'active',
+          isAdmin: false,
+        }),
       plan,
       subscription_status: 'active',
       lastPaymentOrderId: cleanOrderId,
@@ -620,19 +873,32 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const signOut = async () => {
-    await supabase.auth.signOut();
+    try {
+      await supabase.auth.signOut();
+    } catch {
+      // Ignore network errors on signOut
+    }
+    removeStoredKey(FALLBACK_SESSION_KEY);
+    removeStoredKey(PAID_SESSION_KEY);
     setSession(null);
     setUser(null);
+    setFallbackTrial(null);
+    setDirectPaid(null);
     setProfile(null);
   };
 
+  const isSignedIn = Boolean(user || fallbackTrial || directPaid);
+  const activeAccountEmail =
+    user?.email || profile?.email || fallbackTrial?.email || directPaid?.email || null;
+
   const isAdmin =
-    Boolean(user?.email === BOOTSTRAP_ADMIN_EMAIL) || Boolean(profile?.isAdmin === true);
+    Boolean(activeAccountEmail === BOOTSTRAP_ADMIN_EMAIL && user) ||
+    Boolean(profile?.isAdmin === true && user);
 
   const trialStatus = useMemo(() => getTrialStatus(profile, nowMs), [profile, nowMs]);
 
   const hasPaidAccess = Boolean(
-    profile?.subscription_status === 'active' && profile.plan !== 'free'
+    directPaid || (profile?.subscription_status === 'active' && profile.plan !== 'free')
   );
 
   const hasProAccess = Boolean(hasPaidAccess || trialStatus.isTrialActive || isAdmin);
@@ -644,15 +910,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         session,
         profile,
         loading,
+        isSignedIn,
+        activeAccountEmail,
         isAdmin,
-        googleProviderEnabled,
         trialStatus,
         hasPaidAccess,
         hasProAccess,
-        signInWithGoogle,
-        signInWithEmail,
-        signUpWithEmail,
-        resendVerificationEmail,
+        signUpOrContinueWithEmail,
         startFreeTrial,
         unlockPaidPlanFromPayPal,
         getAccessToken,

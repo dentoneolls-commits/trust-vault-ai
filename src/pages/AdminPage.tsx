@@ -125,7 +125,7 @@ export const AdminPage: React.FC = () => {
               to={user ? '/' : '/login'}
               className="inline-flex items-center justify-center h-9 px-4 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white"
             >
-              {user ? 'Return to Workspace' : 'Sign In'}
+              {user ? 'Return to Workspace' : 'Sign Up'}
             </Link>
           </div>
         </div>

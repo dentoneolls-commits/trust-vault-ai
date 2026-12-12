@@ -1,5 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { loadScript } from '@paypal/paypal-js';
 import { AlertCircle, CheckCircle2, Loader2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -12,13 +11,11 @@ export const PAYPAL_LIVE_CLIENT_ID =
 interface PayPalCheckoutButtonProps {
   selectedPlan: PaidPlanId;
   onSuccess?: (plan: PaidPlanId, orderId: string) => void;
-  onNavigateAway?: () => void;
 }
 
 export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
   selectedPlan,
   onSuccess,
-  onNavigateAway,
 }) => {
   const { user, getAccessToken, unlockPaidPlanFromPayPal } = useAuth();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -27,16 +24,17 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
+  const checkoutNonce = useMemo(() => {
+    const bytes = new Uint8Array(12);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }, []);
+
   const planDef = PLANS[selectedPlan];
 
   useEffect(() => {
     setError(null);
     setSuccessMsg(null);
-
-    if (!user) {
-      setSdkLoading(false);
-      return;
-    }
 
     let cancelled = false;
     let buttonsInstance: { close?: () => Promise<void> } | null = null;
@@ -57,6 +55,8 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
           throw new Error('PayPal Checkout SDK failed to initialize.');
         }
 
+        const customId = `sf_${checkoutNonce}:${selectedPlan}`;
+
         const buttons = paypal.Buttons({
           style: {
             layout: 'vertical',
@@ -71,7 +71,7 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
               intent: 'CAPTURE',
               purchase_units: [
                 {
-                  custom_id: `${user!.id}:${selectedPlan}`,
+                  custom_id: customId,
                   description: `SecurityFill — ${planDef.name} Monthly Subscription`,
                   amount: {
                     currency_code: 'USD',
@@ -98,20 +98,21 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
                 );
               }
 
-              const accessToken = await getAccessToken();
-              if (!accessToken) {
-                throw new Error('Please sign in again to verify your PayPal payment.');
+              const accessToken = user ? await getAccessToken() : null;
+              const headers: Record<string, string> = {
+                'Content-Type': 'application/json',
+              };
+              if (accessToken) {
+                headers.Authorization = `Bearer ${accessToken}`;
               }
 
               const verifyResponse = await fetch('/api/paypal/verify-order', {
                 method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${accessToken}`,
-                },
+                headers,
                 body: JSON.stringify({
                   orderId,
                   selectedPlan,
+                  checkoutNonce,
                 }),
               });
 
@@ -196,24 +197,15 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
         void buttonsInstance.close().catch(() => undefined);
       }
     };
-  }, [selectedPlan, planDef.monthlyUSD, planDef.name, user, getAccessToken, unlockPaidPlanFromPayPal, onSuccess]);
-
-  if (!user) {
-    return (
-      <div className="p-4 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-between gap-4">
-        <p className="text-xs text-amber-200 leading-relaxed">
-          Sign in with your SecurityFill account first so PayPal unlocks paid features immediately after payment.
-        </p>
-        <Link
-          to="/login"
-          onClick={onNavigateAway}
-          className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white whitespace-nowrap shrink-0"
-        >
-          Sign In
-        </Link>
-      </div>
-    );
-  }
+  }, [
+    selectedPlan,
+    planDef.monthlyUSD,
+    planDef.name,
+    checkoutNonce,
+    getAccessToken,
+    unlockPaidPlanFromPayPal,
+    onSuccess,
+  ]);
 
   return (
     <div className="space-y-3">

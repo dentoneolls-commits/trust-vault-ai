@@ -368,15 +368,18 @@ ${questionBlock}`,
     }
   });
 
+  const verifiedPayPalOrderMap = new Map<string, string>();
+
   // Server-side PayPal REST order verification (uses PAYPAL_CLIENT_SECRET)
   app.post('/api/paypal/verify-order', async (req, res) => {
-    let authUser: { uid: string; email: string };
-    try {
-      authUser = await verifySupabaseBearerToken(req.headers.authorization);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unauthorized';
-      res.status(401).json({ error: msg });
-      return;
+    let authUser: { uid: string; email: string } | null = null;
+    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
+      try {
+        authUser = await verifySupabaseBearerToken(req.headers.authorization);
+      } catch {
+        // Proceed as direct checkout if bearer token expired during checkout
+        authUser = null;
+      }
     }
 
     const clientSecret = process.env.PAYPAL_CLIENT_SECRET?.trim();
@@ -389,9 +392,15 @@ ${questionBlock}`,
       return;
     }
 
-    const body = req.body as { orderId?: unknown; selectedPlan?: unknown };
+    const body = req.body as {
+      orderId?: unknown;
+      selectedPlan?: unknown;
+      checkoutNonce?: unknown;
+    };
     const orderId = typeof body?.orderId === 'string' ? body.orderId.trim() : '';
     const selectedPlan = typeof body?.selectedPlan === 'string' ? body.selectedPlan.trim() : '';
+    const checkoutNonce =
+      typeof body?.checkoutNonce === 'string' ? body.checkoutNonce.trim() : '';
 
     if (!/^[a-zA-Z0-9_-]{5,128}$/.test(orderId)) {
       res.status(400).json({ error: 'Invalid PayPal orderId format.' });
@@ -401,9 +410,30 @@ ${questionBlock}`,
       res.status(400).json({ error: 'Invalid subscription plan specified.' });
       return;
     }
+    if (!/^[a-zA-Z0-9_-]{6,64}$/.test(checkoutNonce)) {
+      res.status(400).json({ error: 'Invalid PayPal checkout session reference.' });
+      return;
+    }
 
     const planId = selectedPlan as PaidPlanId;
     const expectedAmountUSD = PLAN_PRICES_USD[planId];
+    const expectedNonceCustomId = `sf_${checkoutNonce}:${planId}`;
+    const legacyGuestCustomId = `guest_${checkoutNonce}:${planId}`;
+    const legacyUserCustomId = authUser ? `${authUser.uid}:${planId}` : null;
+
+    const previouslyClaimedCustomId = verifiedPayPalOrderMap.get(orderId);
+    if (
+      previouslyClaimedCustomId &&
+      previouslyClaimedCustomId !== expectedNonceCustomId &&
+      previouslyClaimedCustomId !== legacyGuestCustomId &&
+      (!legacyUserCustomId || previouslyClaimedCustomId !== legacyUserCustomId)
+    ) {
+      res.status(409).json({
+        error: 'This PayPal order ID has already been redeemed for another session.',
+      });
+      return;
+    }
+
     const clientId = process.env.PAYPAL_CLIENT_ID?.trim() || DEFAULT_PAYPAL_CLIENT_ID;
     const paypalBase = getPayPalApiBase();
 
@@ -489,10 +519,14 @@ ${questionBlock}`,
         return;
       }
 
-      const expectedCustomId = `${authUser.uid}:${planId}`;
-      if (unit.custom_id !== expectedCustomId) {
+      const customIdMatches =
+        unit.custom_id === expectedNonceCustomId ||
+        unit.custom_id === legacyGuestCustomId ||
+        (legacyUserCustomId !== null && unit.custom_id === legacyUserCustomId);
+
+      if (!customIdMatches) {
         res.status(403).json({
-          error: 'PayPal order does not match this signed-in account and selected plan.',
+          error: 'PayPal order does not match this checkout session and selected plan.',
         });
         return;
       }
@@ -522,6 +556,8 @@ ${questionBlock}`,
         return;
       }
 
+      verifiedPayPalOrderMap.set(orderId, unit.custom_id || expectedNonceCustomId);
+
       res.json({
         verified: true,
         orderId,
@@ -529,7 +565,7 @@ ${questionBlock}`,
         plan: planId,
         amountUSD: expectedAmountUSD,
         currency: 'USD',
-        payerEmail: orderData.payer?.email_address || authUser.email,
+        payerEmail: orderData.payer?.email_address || authUser?.email || '',
       });
     } catch (err) {
       console.error('PayPal verification failed:', err);

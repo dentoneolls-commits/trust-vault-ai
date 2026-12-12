@@ -4,6 +4,7 @@ import { Download, LogOut, ShieldCheck, Smartphone, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { CURRENCIES } from '../lib/currency';
+import { formatTrialRemaining } from '../lib/trialProtection';
 import type { CurrencyCode } from '../types';
 
 interface HeaderProps {
@@ -17,7 +18,8 @@ export const Header: React.FC<HeaderProps> = ({
   onCurrencyChange,
   onOpenUpgrade,
 }) => {
-  const { user, profile, isAdmin, trialStatus, hasPaidAccess, signOut } = useAuth();
+  const { isSignedIn, activeAccountEmail, profile, isAdmin, trialStatus, hasPaidAccess, signOut } =
+    useAuth();
   const { canNativeInstall, isInstalled, isIOS, install } = usePWAInstall();
   const [showInstallGuide, setShowInstallGuide] = useState(false);
   const location = useLocation();
@@ -98,7 +100,7 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
             )}
 
-            {user ? (
+            {isSignedIn ? (
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
@@ -108,18 +110,18 @@ export const Header: React.FC<HeaderProps> = ({
                   {hasPaidAccess && profile
                     ? `Plan: ${profile.plan.charAt(0).toUpperCase() + profile.plan.slice(1)}`
                     : trialStatus.isTrialActive
-                      ? '24h Trial Active'
+                      ? `24h Trial (${formatTrialRemaining(trialStatus.remainingMs)})`
                       : 'Upgrade Plan'}
                 </button>
                 <button
                   type="button"
                   onClick={() => void signOut()}
-                  title={`Sign out (${user.email || 'Account'})`}
+                  title={`Sign out (${activeAccountEmail || 'Account'})`}
                   className="h-9 px-2.5 rounded-lg border border-slate-700/80 bg-[#111827] hover:bg-slate-800 text-slate-300 hover:text-white transition-colors inline-flex items-center gap-1.5 text-xs whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <LogOut className="w-3.5 h-3.5" />
-                  <span className="hidden lg:inline max-w-[120px] truncate">
-                    {user.email}
+                  <span className="hidden lg:inline max-w-[140px] truncate">
+                    {activeAccountEmail || 'Trial Session'}
                   </span>
                 </button>
               </div>
@@ -128,7 +130,7 @@ export const Header: React.FC<HeaderProps> = ({
                 to="/login"
                 className="inline-flex items-center justify-center h-9 px-4 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
               >
-                Sign In
+                Sign Up
               </Link>
             )}
           </div>
