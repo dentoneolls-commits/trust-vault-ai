@@ -29,12 +29,6 @@ export interface ComplianceAnswer {
   approved: boolean;
 }
 
-export interface FirestoreTimestampLike {
-  toMillis?: () => number;
-  seconds?: number;
-  nanoseconds?: number;
-}
-
 export interface UserProfile {
   uid: string;
   email: string;
@@ -42,13 +36,13 @@ export interface UserProfile {
   plan: PlanId;
   subscription_status: SubscriptionStatus;
   isAdmin: boolean;
-  trialStartedAt?: FirestoreTimestampLike | null;
+  trialStartedAt?: string | number | null;
   trialFingerprint?: string;
   trialEmailHash?: string;
   normalizedEmail?: string;
   lastPaymentOrderId?: string;
-  createdAt?: FirestoreTimestampLike | null;
-  updatedAt?: FirestoreTimestampLike | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
 }
 
 export interface TrialStatus {
@@ -71,5 +65,5 @@ export interface PayPalOrder {
   currency: 'USD';
   status: 'COMPLETED';
   payerEmail?: string;
-  createdAt?: FirestoreTimestampLike | null;
+  createdAt?: string | null;
 }

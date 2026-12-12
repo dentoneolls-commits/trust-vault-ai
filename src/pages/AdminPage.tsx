@@ -1,17 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Lock, ShieldAlert } from 'lucide-react';
-import {
-  collection,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-} from 'firebase/firestore';
 import { useAuth } from '../context/AuthContext';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { isMissingTableError, supabase } from '../lib/supabase';
 import { formatTrialRemaining, getTrialStatus } from '../lib/trialProtection';
-import type { PayPalOrder, UserProfile } from '../types';
+import type { PaidPlanId, PayPalOrder, PlanId, SubscriptionStatus, UserProfile } from '../types';
 
 export const AdminPage: React.FC = () => {
   const { user, loading, isAdmin } = useAuth();
@@ -26,44 +19,77 @@ export const AdminPage: React.FC = () => {
       return;
     }
 
-    const ordersQuery = query(
-      collection(db, 'paypal_orders'),
-      orderBy('createdAt', 'desc'),
-      limit(100)
-    );
-    const unsubOrders = onSnapshot(
-      ordersQuery,
-      (snapshot) => {
-        setOrders(
-          snapshot.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<PayPalOrder, 'id'>),
-          }))
-        );
-      },
-      (err) => {
-        handleFirestoreError(err, OperationType.LIST, 'paypal_orders');
-      }
-    );
+    let cancelled = false;
+    async function loadAdminData() {
+      try {
+        const { data: orderRows, error: orderErr } = await supabase
+          .from('paypal_orders')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(100);
 
-    const usersQuery = query(
-      collection(db, 'users'),
-      orderBy('createdAt', 'desc'),
-      limit(100)
-    );
-    const unsubUsers = onSnapshot(
-      usersQuery,
-      (snapshot) => {
-        setUsers(snapshot.docs.map((d) => d.data() as UserProfile));
-      },
-      (err) => {
-        handleFirestoreError(err, OperationType.LIST, 'users');
+        if (!cancelled && !orderErr && Array.isArray(orderRows)) {
+          setOrders(
+            orderRows.map((row: Record<string, unknown>) => ({
+              id: String(row.id || row.order_id || ''),
+              userId: String(row.user_id || ''),
+              email: String(row.email || ''),
+              orderId: String(row.order_id || row.id || ''),
+              captureId: String(row.capture_id || ''),
+              plan: (row.plan as PaidPlanId) || 'starter',
+              amountUSD: Number(row.amount_usd || 0),
+              currency: 'USD',
+              status: 'COMPLETED',
+              payerEmail: typeof row.payer_email === 'string' ? row.payer_email : undefined,
+              createdAt: typeof row.created_at === 'string' ? row.created_at : null,
+            }))
+          );
+        } else if (orderErr && !isMissingTableError(orderErr)) {
+          console.warn('Admin paypal_orders query warning:', orderErr.message);
+        }
+      } catch {
+        // Resilient when table does not exist
       }
-    );
 
+      try {
+        const { data: profileRows, error: profileErr } = await supabase
+          .from('profiles')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(100);
+
+        if (!cancelled && !profileErr && Array.isArray(profileRows)) {
+          setUsers(
+            profileRows.map((row: Record<string, unknown>) => ({
+              uid: String(row.id || ''),
+              email: String(row.email || ''),
+              displayName: typeof row.display_name === 'string' ? row.display_name : undefined,
+              plan: (row.plan as PlanId) || 'free',
+              subscription_status: (row.subscription_status as SubscriptionStatus) || 'inactive',
+              isAdmin: row.is_admin === true,
+              trialStartedAt: typeof row.trial_started_at === 'string' ? row.trial_started_at : null,
+              trialFingerprint:
+                typeof row.trial_fingerprint === 'string' ? row.trial_fingerprint : undefined,
+              trialEmailHash:
+                typeof row.trial_email_hash === 'string' ? row.trial_email_hash : undefined,
+              normalizedEmail:
+                typeof row.normalized_email === 'string' ? row.normalized_email : undefined,
+              lastPaymentOrderId:
+                typeof row.last_payment_order_id === 'string' ? row.last_payment_order_id : undefined,
+              createdAt: typeof row.created_at === 'string' ? row.created_at : null,
+            }))
+          );
+        } else if (profileErr && !isMissingTableError(profileErr)) {
+          console.warn('Admin profiles query warning:', profileErr.message);
+        }
+      } catch {
+        // Resilient when table does not exist
+      }
+    }
+
+    void loadAdminData();
     return () => {
-      unsubOrders();
-      unsubUsers();
+      cancelled = true;
     };
   }, [user, isAdmin]);
 
@@ -92,7 +118,7 @@ export const AdminPage: React.FC = () => {
           <Lock className="w-8 h-8 text-rose-400 mx-auto" />
           <h1 className="text-xl font-bold text-white">Administrator Access Required</h1>
           <p className="text-xs text-slate-400 leading-relaxed">
-            The PayPal Revenue &amp; Trial Audit console is restricted to accounts with <span className="font-mono text-slate-200">isAdmin == true</span>.
+            The SecurityFill PayPal Revenue &amp; Trial Audit console is restricted to administrator accounts.
           </p>
           <div className="pt-2">
             <Link
@@ -113,7 +139,7 @@ export const AdminPage: React.FC = () => {
         <div className="space-y-1.5">
           <div className="flex items-center gap-2 text-blue-400 text-xs font-medium">
             <ShieldAlert className="w-4 h-4" />
-            <span>Protected Admin Console</span>
+            <span>SecurityFill Admin Console</span>
           </div>
           <h1 className="text-2xl font-bold text-white">
             PayPal Orders &amp; 24-Hour Trial Audit
@@ -200,14 +226,14 @@ export const AdminPage: React.FC = () => {
         <section className="bg-[#111827] border border-slate-800 rounded-xl overflow-hidden">
           {trialUsers.length === 0 ? (
             <div className="p-12 text-center text-xs text-slate-400">
-              No 24-hour free trials claimed yet.
+              No 24-hour free trials recorded in Supabase profiles yet.
             </div>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-800 bg-[#0B1120]/80 text-slate-400">
-                    <th className="py-3 px-4">Google Email</th>
+                    <th className="py-3 px-4">Account Email</th>
                     <th className="py-3 px-4">Normalized Email</th>
                     <th className="py-3 px-4">Device Fingerprint</th>
                     <th className="py-3 px-4">Plan</th>

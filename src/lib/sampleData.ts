@@ -8,7 +8,7 @@ export const SAMPLE_VAULT_DOCS: VaultDocument[] = [
     updatedAtLabel: 'Sample Policy · 4 Sections',
     content: `[Page 1]
 Section 1.1 — Access Control & Multi-Factor Authentication (MFA)
-TrustVault Production Infrastructure enforces phishing-resistant Multi-Factor Authentication (FIDO2/WebAuthn or hardware TOTP) across 100% of workforce identity accounts, cloud console logins, VPN gateways, and production database bastions. Administrative SSH access uses short-lived ephemeral certificates with 4-hour maximum TTL.
+SecurityFill Production Infrastructure enforces phishing-resistant Multi-Factor Authentication (FIDO2/WebAuthn or hardware TOTP) across 100% of workforce identity accounts, cloud console logins, VPN gateways, and production database bastions. Administrative SSH access uses short-lived ephemeral certificates with 4-hour maximum TTL.
 
 [Page 4]
 Section 2.3 — Encryption at Rest and in Transit
@@ -20,7 +20,7 @@ Automated container and dependency vulnerability scanning executes on every CI/C
 
 [Page 12]
 Section 5.2 — Incident Response & Breach Notification
-TrustVault maintains a 24/7 Security Operations Center (SOC) with automated SIEM correlation and PagerDuty escalation. Confirmed security incidents impacting customer confidentiality or integrity trigger formal customer notification within 24 hours of confirmation (and no later than 72 hours for regulatory GDPR events).`,
+SecurityFill maintains a 24/7 Security Operations Center (SOC) with automated SIEM correlation and PagerDuty escalation. Confirmed security incidents impacting customer confidentiality or integrity trigger formal customer notification within 24 hours of confirmation (and no later than 72 hours for regulatory GDPR events).`,
   },
   {
     id: 'sample-iso27001-policy',

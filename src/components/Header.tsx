@@ -50,7 +50,7 @@ export const Header: React.FC<HeaderProps> = ({
             className="flex items-center gap-2.5 text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 font-display focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded-md"
           >
             <ShieldCheck className="w-5 h-5 text-blue-500 shrink-0" />
-            <span>TrustVault AI</span>
+            <span>SecurityFill</span>
           </Link>
 
           {/* Zone 2: Concise single-line navigation links */}
@@ -163,7 +163,7 @@ export const Header: React.FC<HeaderProps> = ({
               <div className="flex items-center gap-2.5">
                 <Smartphone className="w-5 h-5 text-blue-400 shrink-0" />
                 <h3 id="pwa-guide-title" className="text-lg font-semibold text-white">
-                  Install TrustVault AI
+                  Install SecurityFill
                 </h3>
               </div>
               <button
@@ -177,7 +177,7 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
 
             <p className="text-sm text-slate-300 leading-relaxed">
-              Install TrustVault AI as a standalone application for instant access and offline compliance template availability.
+              Install SecurityFill as a standalone application for instant access and offline compliance template availability.
             </p>
 
             <div className="space-y-4 text-sm">
@@ -196,7 +196,7 @@ export const Header: React.FC<HeaderProps> = ({
                 <div className="font-semibold text-blue-400">Android &amp; Desktop (Chrome / Edge)</div>
                 <ol className="list-decimal list-inside text-slate-300 space-y-1 text-xs leading-relaxed">
                   <li>Open the browser menu (three dots) or address bar install icon.</li>
-                  <li>Select &ldquo;Install TrustVault AI&rdquo; or &ldquo;Add to Home screen&rdquo;.</li>
+                  <li>Select &ldquo;Install SecurityFill&rdquo; or &ldquo;Add to Home screen&rdquo;.</li>
                   <li>Confirm installation to launch in standalone mode.</li>
                 </ol>
               </div>

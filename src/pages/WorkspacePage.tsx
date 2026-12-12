@@ -1,17 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
 import * as XLSX from 'xlsx';
-import {
-  addDoc,
-  collection,
-  deleteDoc,
-  doc,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
 import {
   AlertCircle,
   Check,
@@ -29,8 +17,8 @@ import {
   Upload,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { SAMPLE_QUESTIONS, SAMPLE_VAULT_DOCS } from '../lib/sampleData';
+import { isMissingTableError, supabase } from '../lib/supabase';
 import { formatTrialRemaining } from '../lib/trialProtection';
 import type {
   ComplianceAnswer,
@@ -51,11 +39,9 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
   const {
     user,
     profile,
-    isGoogleUser,
     trialStatus,
     hasPaidAccess,
     hasProAccess,
-    signInWithGoogle,
     startFreeTrial,
   } = useAuth();
 
@@ -64,8 +50,8 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
   const [trialError, setTrialError] = useState<string | null>(null);
 
   // Left panel: Knowledge Vault state
-  const [cloudDocs, setCloudDocs] = useState<VaultDocument[]>([]);
-  const [localDocs, setLocalDocs] = useState<VaultDocument[]>([]);
+  const [vaultDocs, setVaultDocs] = useState<VaultDocument[]>([]);
+  const [vaultDbAvailable, setVaultDbAvailable] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newFramework, setNewFramework] = useState<PolicyFramework>('SOC2');
   const [newContent, setNewContent] = useState('');
@@ -88,44 +74,52 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
   const policyFileRef = useRef<HTMLInputElement>(null);
   const sheetFileRef = useRef<HTMLInputElement>(null);
 
-  const isCloudSynced = Boolean(user && user.emailVerified);
-  const vaultDocs = isCloudSynced ? cloudDocs : localDocs;
-
-  // Listen to user's private vault_docs in Firestore
+  // Load user's private vault_docs from Supabase when signed in (safe fallback if table missing)
   useEffect(() => {
-    if (!user || !user.emailVerified) {
-      setCloudDocs([]);
+    if (!user) {
+      setVaultDbAvailable(false);
       return;
     }
 
-    const q = query(collection(db, 'vault_docs'), where('userId', '==', user.uid));
-    const unsub = onSnapshot(
-      q,
-      (snapshot) => {
-        const docs: VaultDocument[] = snapshot.docs.map((d) => {
-          const data = d.data() as {
-            userId: string;
-            title: string;
-            framework: PolicyFramework;
-            content: string;
-          };
-          return {
-            id: d.id,
-            userId: data.userId,
-            title: data.title,
-            framework: data.framework || 'Custom',
-            content: data.content,
-            updatedAtLabel: 'Synced to Firestore',
-          };
-        });
-        setCloudDocs(docs);
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'vault_docs');
-      }
-    );
+    let cancelled = false;
+    async function loadVaultDocs() {
+      try {
+        const { data, error } = await supabase
+          .from('vault_docs')
+          .select('*')
+          .eq('user_id', user!.id)
+          .order('created_at', { ascending: false });
 
-    return () => unsub();
+        if (cancelled) return;
+        if (error) {
+          if (isMissingTableError(error)) {
+            setVaultDbAvailable(false);
+            return;
+          }
+          console.warn('Supabase vault_docs query warning:', error.message);
+          setVaultDbAvailable(false);
+          return;
+        }
+
+        setVaultDbAvailable(true);
+        const mapped: VaultDocument[] = (data || []).map((row: Record<string, unknown>) => ({
+          id: String(row.id || ''),
+          userId: String(row.user_id || user!.id),
+          title: String(row.title || ''),
+          framework: (row.framework as PolicyFramework) || 'Custom',
+          content: String(row.content || ''),
+          updatedAtLabel: 'Synced to Supabase',
+        }));
+        setVaultDocs(mapped);
+      } catch {
+        if (!cancelled) setVaultDbAvailable(false);
+      }
+    }
+
+    void loadVaultDocs();
+    return () => {
+      cancelled = true;
+    };
   }, [user]);
 
   const activeQuestions: QuestionItem[] = useMemo(() => {
@@ -151,12 +145,12 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
 
   const handleStartFreeTrial = async () => {
     setTrialError(null);
+    if (!user) {
+      onOpenUpgrade('growth');
+      return;
+    }
     setTrialBusy(true);
     try {
-      if (!user) {
-        await signInWithGoogle();
-        return;
-      }
       await startFreeTrial();
     } catch (err) {
       setTrialError(err instanceof Error ? err.message : 'Unable to start 24-hour free trial.');
@@ -169,33 +163,49 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
     setVaultError(null);
     setWorkerError(null);
 
-    if (isCloudSynced && user) {
+    if (user && vaultDbAvailable) {
       setVaultBusy(true);
       try {
-        const existingTitles = new Set(cloudDocs.map((d) => d.title));
+        const existingTitles = new Set(vaultDocs.map((d) => d.title));
         const missingSamples = SAMPLE_VAULT_DOCS.filter((s) => !existingTitles.has(s.title));
         if (missingSamples.length > 0) {
-          const batch = writeBatch(db);
-          for (const sample of missingSamples) {
-            const ref = doc(collection(db, 'vault_docs'));
-            batch.set(ref, {
-              userId: user.uid,
-              title: sample.title.slice(0, 200),
-              framework: sample.framework,
-              content: sample.content.slice(0, 200000),
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
+          const { data: inserted, error } = await supabase
+            .from('vault_docs')
+            .insert(
+              missingSamples.map((s) => ({
+                user_id: user.id,
+                title: s.title.slice(0, 200),
+                framework: s.framework,
+                content: s.content.slice(0, 200000),
+              }))
+            )
+            .select('*');
+
+          if (!error && Array.isArray(inserted)) {
+            const added: VaultDocument[] = inserted.map((row: Record<string, unknown>) => ({
+              id: String(row.id || ''),
+              userId: String(row.user_id || user.id),
+              title: String(row.title || ''),
+              framework: (row.framework as PolicyFramework) || 'Custom',
+              content: String(row.content || ''),
+              updatedAtLabel: 'Synced to Supabase',
+            }));
+            setVaultDocs((prev) => [...added, ...prev]);
+          } else {
+            setVaultDocs((prev) => [...missingSamples, ...prev]);
           }
-          await batch.commit();
         }
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, 'vault_docs');
+      } catch {
+        setVaultDocs(SAMPLE_VAULT_DOCS);
       } finally {
         setVaultBusy(false);
       }
     } else {
-      setLocalDocs(SAMPLE_VAULT_DOCS);
+      const existingIds = new Set(vaultDocs.map((d) => d.id));
+      const missing = SAMPLE_VAULT_DOCS.filter((s) => !existingIds.has(s.id));
+      if (missing.length > 0) {
+        setVaultDocs((prev) => [...missing, ...prev]);
+      }
     }
 
     if (activeQuestions.length === 0) {
@@ -218,51 +228,68 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
       return;
     }
 
-    if (isCloudSynced && user) {
+    if (user && vaultDbAvailable) {
       setVaultBusy(true);
       try {
-        await addDoc(collection(db, 'vault_docs'), {
-          userId: user.uid,
-          title,
-          framework: newFramework,
-          content,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        setNewTitle('');
-        setNewContent('');
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, 'vault_docs');
+        const { data, error } = await supabase
+          .from('vault_docs')
+          .insert({
+            user_id: user.id,
+            title,
+            framework: newFramework,
+            content,
+          })
+          .select('*')
+          .single();
+
+        if (!error && data) {
+          const row = data as Record<string, unknown>;
+          setVaultDocs((prev) => [
+            {
+              id: String(row.id || ''),
+              userId: user.id,
+              title,
+              framework: newFramework,
+              content,
+              updatedAtLabel: 'Synced to Supabase',
+            },
+            ...prev,
+          ]);
+          setNewTitle('');
+          setNewContent('');
+          return;
+        }
+      } catch {
+        // Fallback to local session state below
       } finally {
         setVaultBusy(false);
       }
-    } else {
-      const created: VaultDocument = {
-        id: `local-${Date.now()}`,
-        title,
-        framework: newFramework,
-        content,
-        updatedAtLabel: 'Session draft',
-      };
-      setLocalDocs((prev) => [created, ...prev]);
-      setNewTitle('');
-      setNewContent('');
     }
+
+    const created: VaultDocument = {
+      id: `local-${Date.now()}`,
+      title,
+      framework: newFramework,
+      content,
+      updatedAtLabel: 'Session vault',
+    };
+    setVaultDocs((prev) => [created, ...prev]);
+    setNewTitle('');
+    setNewContent('');
   };
 
   const handleDeleteVaultDoc = async (docId: string) => {
     setVaultError(null);
     if (selectedDocId === docId) setSelectedDocId(null);
 
-    if (isCloudSynced && !docId.startsWith('local-') && !docId.startsWith('sample-')) {
+    if (user && vaultDbAvailable && !docId.startsWith('local-') && !docId.startsWith('sample-')) {
       try {
-        await deleteDoc(doc(db, 'vault_docs', docId));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, `vault_docs/${docId}`);
+        await supabase.from('vault_docs').delete().eq('id', docId).eq('user_id', user.id);
+      } catch {
+        // Ignore DB error and update local state cleanly
       }
-    } else {
-      setLocalDocs((prev) => prev.filter((d) => d.id !== docId));
     }
+    setVaultDocs((prev) => prev.filter((d) => d.id !== docId));
   };
 
   const handlePolicyFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -351,7 +378,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
     setWorkerError(null);
     if (!hasProAccess) {
       setWorkerError(
-        'Start your 24-hour Google-verified free trial or upgrade with PayPal to run the Gemini 2.5 Pro Questionnaire Auto-Filler.'
+        'Start your 24-hour free trial or upgrade with PayPal to run the Gemini 2.5 Pro Questionnaire Auto-Filler.'
       );
       return;
     }
@@ -435,7 +462,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
     ];
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Completed Questionnaire');
-    XLSX.writeFile(wb, 'TrustVault_Completed_Questionnaire.xlsx');
+    XLSX.writeFile(wb, 'SecurityFill_Completed_Questionnaire.xlsx');
   };
 
   const highConfidenceCount = useMemo(
@@ -468,11 +495,11 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
 
   return (
     <main className="max-w-[1440px] mx-auto px-4 sm:px-6 py-8 space-y-8">
-      {/* Workspace Header & KPI Summary Strip */}
+      {/* Hero & KPI Summary Strip */}
       <section className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-6 border-b border-slate-800/80">
         <div className="space-y-2 max-w-2xl">
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">
-            Enterprise Security Questionnaire Worker
+            SecurityFill &mdash; AI Security Questionnaire Worker
           </h1>
           <p className="text-sm text-slate-300 leading-relaxed">
             Ground vendor security assessments in your SOC 2, ISO 27001, and GDPR policies with Gemini 2.5 Pro citations and SheetJS Excel export.
@@ -519,7 +546,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
             {hasPaidAccess ? (
               <>
                 <div className="text-sm font-semibold text-white capitalize">
-                  {profile?.plan} Plan Active &mdash; Paid Features Unlocked
+                  SecurityFill {profile?.plan} Plan Active &mdash; Paid Features Unlocked
                 </div>
                 <p className="text-xs text-slate-400">
                   Full Gemini 2.5 Pro compliance auto-fill, inline editing, and Excel export enabled.
@@ -534,7 +561,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
                   </span>
                 </div>
                 <p className="text-xs text-slate-400">
-                  Trial anchored to your Google account and device fingerprint in Firestore. Upgrade anytime with PayPal.
+                  Trial anchored to your Supabase account and device fingerprint. Upgrade anytime with PayPal.
                 </p>
               </>
             ) : trialStatus.isTrialExpired ? (
@@ -549,10 +576,10 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
             ) : (
               <>
                 <div className="text-sm font-semibold text-white">
-                  Unlock AI Questionnaire Auto-Fill &amp; Excel Export
+                  Unlock SecurityFill AI Auto-Fill &amp; Excel Export
                 </div>
                 <p className="text-xs text-slate-400">
-                  Sign in with Google to start a 24-hour free trial (1 per normalized email &amp; device) or upgrade with PayPal.
+                  Create an account to start your 24-hour free trial (1 per normalized email &amp; device) or upgrade with PayPal.
                 </p>
               </>
             )}
@@ -572,13 +599,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
               disabled={trialBusy}
               className="h-9 px-4 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
             >
-              {trialBusy
-                ? 'Verifying eligibility...'
-                : !user
-                  ? 'Sign In with Google for 24h Trial'
-                  : !isGoogleUser
-                    ? 'Continue with Google for 24h Trial'
-                    : 'Start 24-Hour Free Trial'}
+              {trialBusy ? 'Activating...' : 'Start 24-Hour Free Trial'}
             </button>
           )}
           {!hasPaidAccess && (
@@ -604,9 +625,9 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
                 <h2 className="text-base font-semibold text-white">Knowledge Vault</h2>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                {isCloudSynced
-                  ? 'Encrypted Firestore sync active'
-                  : 'Session vault active · Sign in to persist'}
+                {user && vaultDbAvailable
+                  ? 'Encrypted Supabase sync active'
+                  : 'Workspace policy store ready'}
               </p>
             </div>
             <button
@@ -619,15 +640,6 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ onOpenUpgrade }) =
               Load Sample Data
             </button>
           </div>
-
-          {user && !user.emailVerified && (
-            <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex items-center justify-between gap-3">
-              <span>Verify your email address to sync Knowledge Vault documents to Firestore.</span>
-              <Link to="/login" className="text-amber-300 underline whitespace-nowrap shrink-0">
-                Verify
-              </Link>
-            </div>
-          )}
 
           {/* Add / Upload Policy Form */}
           <form onSubmit={handleAddVaultDoc} className="space-y-3">

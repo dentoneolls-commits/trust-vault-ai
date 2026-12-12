@@ -15,13 +15,12 @@ interface PricingPageProps {
 export const PricingPage: React.FC<PricingPageProps> = ({
   currency,
   onCurrencyChange,
+  onSelectPlan,
 }) => {
   const {
     user,
-    isGoogleUser,
     trialStatus,
     hasPaidAccess,
-    signInWithGoogle,
     startFreeTrial,
   } = useAuth();
   const [checkoutPlan, setCheckoutPlan] = useState<PaidPlanId>('growth');
@@ -32,12 +31,12 @@ export const PricingPage: React.FC<PricingPageProps> = ({
 
   const handleTrialAction = async () => {
     setTrialError(null);
+    if (!user) {
+      onSelectPlan(checkoutPlan);
+      return;
+    }
     setTrialBusy(true);
     try {
-      if (!user) {
-        await signInWithGoogle();
-        return;
-      }
       await startFreeTrial();
     } catch (err) {
       setTrialError(err instanceof Error ? err.message : 'Unable to start 24-hour free trial.');
@@ -51,10 +50,10 @@ export const PricingPage: React.FC<PricingPageProps> = ({
       <section className="flex flex-col md:flex-row md:items-end justify-between gap-6 pb-8 border-b border-slate-800/80">
         <div className="space-y-3 max-w-2xl">
           <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-white">
-            Enterprise Compliance Licensing
+            SecurityFill Enterprise Licensing
           </h1>
           <p className="text-base text-slate-300 leading-relaxed">
-            Start with a 24-hour Google-verified free trial or unlock instant paid access with PayPal Checkout using live global currency display.
+            Start with a 24-hour free trial or unlock instant paid access with PayPal Checkout using live global currency display.
           </p>
         </div>
 
@@ -81,17 +80,17 @@ export const PricingPage: React.FC<PricingPageProps> = ({
           <div className="space-y-1.5">
             <div className="flex items-center gap-2 text-blue-400">
               <Clock className="w-4 h-4" />
-              <span className="text-xs font-semibold">24-Hour Free Trial (Google Sign-In Required)</span>
+              <span className="text-xs font-semibold">24-Hour Free Trial</span>
             </div>
             <h2 className="text-lg font-semibold text-white">
               {trialStatus.isTrialActive
                 ? `24-Hour Free Trial Active — ${formatTrialRemaining(trialStatus.remainingMs)} remaining`
                 : trialStatus.isTrialExpired
                   ? 'Your 24-hour free trial has ended'
-                  : 'Evaluate TrustVault AI free for 24 hours'}
+                  : 'Evaluate SecurityFill free for 24 hours'}
             </h2>
             <p className="text-xs text-slate-400 max-w-2xl leading-relaxed">
-              Trial eligibility is anchored in Firestore with Google Sign-In, normalized email verification (blocking + aliases), and device fingerprint checks.
+              Trial eligibility is anchored to your Supabase account with normalized email verification (blocking + aliases) and device fingerprint checks.
             </p>
             {trialError && (
               <p className="text-xs text-rose-400 pt-1" role="alert">
@@ -110,10 +109,8 @@ export const PricingPage: React.FC<PricingPageProps> = ({
               {trialBusy
                 ? 'Checking...'
                 : !user
-                  ? 'Sign In with Google to Start 24h Trial'
-                  : !isGoogleUser
-                    ? 'Switch to Google for 24h Trial'
-                    : 'Start 24-Hour Free Trial'}
+                  ? 'Start 24-Hour Free Trial'
+                  : 'Activate 24-Hour Free Trial'}
             </button>
           )}
         </section>
@@ -137,7 +134,7 @@ export const PricingPage: React.FC<PricingPageProps> = ({
             >
               <div className="space-y-4">
                 <div>
-                  <h2 className="text-xl font-semibold text-white">{plan.name}</h2>
+                  <h2 className="text-xl font-semibold text-white">SecurityFill {plan.name}</h2>
                   <p className="text-xs text-slate-400 mt-1">{plan.audience}</p>
                 </div>
 
@@ -186,7 +183,9 @@ export const PricingPage: React.FC<PricingPageProps> = ({
                     : 'bg-slate-800 hover:bg-slate-700 text-white border border-slate-700'
                 }`}
               >
-                {isSelected ? `Selected: ${plan.name} ($${plan.monthlyUSD})` : `Select ${plan.name}`}
+                {isSelected
+                  ? `Selected: SecurityFill ${plan.name} ($${plan.monthlyUSD})`
+                  : `Select ${plan.name}`}
               </button>
             </div>
           );
@@ -198,7 +197,7 @@ export const PricingPage: React.FC<PricingPageProps> = ({
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-slate-800">
           <div>
             <h3 className="text-base font-semibold text-white">
-              PayPal Checkout &mdash; {PLANS[checkoutPlan].name} Plan
+              PayPal Checkout &mdash; SecurityFill {PLANS[checkoutPlan].name} Plan
             </h3>
             <p className="text-xs text-slate-400 mt-0.5">
               Complete payment with PayPal or debit/credit card to unlock paid features immediately.
@@ -224,7 +223,7 @@ export const PricingPage: React.FC<PricingPageProps> = ({
       {/* Concrete Comparison Matrix */}
       <section className="bg-[#111827] border border-slate-800 rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-800">
-          <h3 className="text-base font-semibold text-white">Plan Capacity &amp; Feature Matrix</h3>
+          <h3 className="text-base font-semibold text-white">SecurityFill Plan Comparison</h3>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">

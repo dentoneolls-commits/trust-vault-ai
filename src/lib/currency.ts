@@ -43,7 +43,7 @@ export const PLANS: Record<PaidPlanId, PlanDefinition> = {
       'SheetJS .xlsx & .csv auto-parsing',
       'SOC 2, ISO 27001 & GDPR citation mapping',
       'Inline review table & Excel export',
-      'Encrypted Firestore Knowledge Vault',
+      'Encrypted Supabase Knowledge Vault',
     ],
   },
   growth: {

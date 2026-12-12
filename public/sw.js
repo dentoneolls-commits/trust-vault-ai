@@ -1,4 +1,4 @@
-const CACHE_NAME = 'trustvault-ai-v1';
+const CACHE_NAME = 'securityfill-v1';
 const PRECACHE_URLS = [
   '/',
   '/manifest.json',

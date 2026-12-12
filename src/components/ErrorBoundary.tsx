@@ -23,7 +23,7 @@ export class ErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
-    console.error('TrustVault ErrorBoundary caught:', error, info);
+    console.error('SecurityFill ErrorBoundary caught:', error, info);
   }
 
   render() {
@@ -32,7 +32,7 @@ export class ErrorBoundary extends React.Component<
       try {
         const parsed = JSON.parse(this.state.message) as { error?: string; operationType?: string; path?: string };
         if (parsed?.error) {
-          friendly = `${parsed.error} (${parsed.operationType || 'operation'} on ${parsed.path || 'Firestore'})`;
+          friendly = `${parsed.error} (${parsed.operationType || 'operation'} on ${parsed.path || 'database'})`;
         }
       } catch {
         // Not JSON

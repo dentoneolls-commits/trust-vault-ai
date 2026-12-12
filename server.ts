@@ -12,6 +12,9 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
+const SUPABASE_URL = 'https://hbppabaqcueoyaxtbghp.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_C2omE4eY424MGtt0RX0vhg_hzvamhAD';
+
 const DEFAULT_PAYPAL_CLIENT_ID =
   'BAAdigt4bbp-Pp8kCMnm0QRhv8r2mDsYYKutt5IceM2Pw8eqRIy4KaWDlaOsvGLIbOdlYNzvYB5zhuNTng';
 
@@ -23,120 +26,49 @@ const PLAN_PRICES_USD = {
 
 type PaidPlanId = keyof typeof PLAN_PRICES_USD;
 
-let cachedFirebaseProjectId: string | null = null;
-function getFirebaseProjectId(): string {
-  if (cachedFirebaseProjectId) return cachedFirebaseProjectId;
-  const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
-  const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { projectId?: string };
-  if (!raw.projectId) {
-    throw new Error('Firebase projectId is missing in firebase-applet-config.json.');
-  }
-  cachedFirebaseProjectId = raw.projectId;
-  return cachedFirebaseProjectId;
-}
-
-let certCache: { certs: Record<string, string>; expiresAt: number } | null = null;
-async function getFirebasePublicCerts(): Promise<Record<string, string>> {
-  const now = Date.now();
-  if (certCache && now < certCache.expiresAt) {
-    return certCache.certs;
-  }
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
-  try {
-    const res = await fetch(
-      'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
-      { signal: controller.signal }
-    );
-    if (!res.ok) {
-      throw new Error(`Failed to fetch Firebase public keys (${res.status}).`);
-    }
-    const certs = (await res.json()) as Record<string, string>;
-    const cacheControl = res.headers.get('cache-control') || '';
-    const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
-    const maxAgeSec = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) : 3600;
-    certCache = { certs, expiresAt: now + maxAgeSec * 1000 };
-    return certs;
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-async function verifyFirebaseBearerToken(
+async function verifySupabaseBearerToken(
   authHeader: string | undefined
 ): Promise<{ uid: string; email: string }> {
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     throw new Error('Missing Authorization Bearer token.');
   }
-  const token = authHeader.slice('Bearer '.length).trim();
-  const parts = token.split('.');
-  if (parts.length !== 3) {
-    throw new Error('Invalid Firebase ID token format.');
+  const accessToken = authHeader.slice('Bearer '.length).trim();
+  if (!accessToken) {
+    throw new Error('Missing Supabase access token.');
   }
 
-  const [encodedHeader, encodedPayload, encodedSignature] = parts;
-  const header = JSON.parse(Buffer.from(encodedHeader, 'base64url').toString('utf8')) as {
-    alg?: string;
-    kid?: string;
-  };
-  const payload = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8')) as {
-    aud?: string;
-    iss?: string;
-    sub?: string;
-    email?: string;
-    email_verified?: boolean;
-    exp?: number;
-    iat?: number;
-    auth_time?: number;
-  };
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+      method: 'GET',
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${accessToken}`,
+      },
+      signal: controller.signal,
+    });
 
-  if (header.alg !== 'RS256' || !header.kid) {
-    throw new Error('Unsupported Firebase token signature algorithm.');
-  }
+    if (!res.ok) {
+      throw new Error('Invalid or expired Supabase session token.');
+    }
 
-  const certs = await getFirebasePublicCerts();
-  const publicCert = certs[header.kid];
-  if (!publicCert) {
-    throw new Error('Unable to match Firebase signing certificate.');
-  }
+    const userData = (await res.json()) as {
+      id?: string;
+      email?: string;
+    };
 
-  const verifier = crypto.createVerify('RSA-SHA256');
-  verifier.update(`${encodedHeader}.${encodedPayload}`);
-  verifier.end();
-  const validSig = verifier.verify(publicCert, Buffer.from(encodedSignature, 'base64url'));
-  if (!validSig) {
-    throw new Error('Invalid Firebase ID token signature.');
-  }
+    if (!userData?.id || typeof userData.id !== 'string') {
+      throw new Error('Supabase user ID missing from session.');
+    }
 
-  const projectId = getFirebaseProjectId();
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (payload.aud !== projectId) {
-    throw new Error('Firebase ID token audience mismatch.');
+    return {
+      uid: userData.id,
+      email: typeof userData.email === 'string' ? userData.email : '',
+    };
+  } finally {
+    clearTimeout(timeout);
   }
-  if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
-    throw new Error('Firebase ID token issuer mismatch.');
-  }
-  if (typeof payload.sub !== 'string' || !payload.sub || payload.sub.length > 128) {
-    throw new Error('Firebase ID token subject is missing.');
-  }
-  if (payload.email_verified !== true) {
-    throw new Error('Verified email address is required.');
-  }
-  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
-    throw new Error('Firebase ID token has expired.');
-  }
-  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
-    throw new Error('Firebase ID token issued-at timestamp is invalid.');
-  }
-  if (typeof payload.auth_time !== 'number' || payload.auth_time > nowSec + 300) {
-    throw new Error('Firebase ID token auth timestamp is invalid.');
-  }
-
-  return {
-    uid: payload.sub,
-    email: typeof payload.email === 'string' ? payload.email : '',
-  };
 }
 
 function getPayPalApiBase(): string {
@@ -320,7 +252,7 @@ async function startServer() {
 
       const response = await ai.models.generateContent({
         model: 'gemini-2.5-pro',
-        contents: `You are an Enterprise Security & Vendor Compliance Auditor for TrustVault AI.
+        contents: `You are an Enterprise Security & Vendor Compliance Auditor for SecurityFill.
 
 Analyze each security questionnaire item strictly against the provided Knowledge Vault policy documents.
 
@@ -440,7 +372,7 @@ ${questionBlock}`,
   app.post('/api/paypal/verify-order', async (req, res) => {
     let authUser: { uid: string; email: string };
     try {
-      authUser = await verifyFirebaseBearerToken(req.headers.authorization);
+      authUser = await verifySupabaseBearerToken(req.headers.authorization);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unauthorized';
       res.status(401).json({ error: msg });
@@ -630,11 +562,11 @@ ${questionBlock}`,
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`TrustVault AI server running on http://0.0.0.0:${PORT}`);
+    console.log(`SecurityFill server running on http://0.0.0.0:${PORT}`);
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start TrustVault AI server:', err);
+  console.error('Failed to start SecurityFill server:', err);
   process.exit(1);
 });

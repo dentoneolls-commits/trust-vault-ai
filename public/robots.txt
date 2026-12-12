@@ -2,4 +2,4 @@ User-agent: *
 Allow: /
 Disallow: /admin
 
-Sitemap: https://trust-vault-ai.vercel.app/sitemap.xml
+Sitemap: https://securityfill.com/sitemap.xml

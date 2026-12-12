@@ -20,7 +20,7 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
   onSuccess,
   onNavigateAway,
 }) => {
-  const { user, unlockPaidPlanFromPayPal } = useAuth();
+  const { user, getAccessToken, unlockPaidPlanFromPayPal } = useAuth();
   const containerRef = useRef<HTMLDivElement>(null);
   const [sdkLoading, setSdkLoading] = useState(true);
   const [processing, setProcessing] = useState(false);
@@ -33,7 +33,7 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
     setError(null);
     setSuccessMsg(null);
 
-    if (!user || !user.emailVerified) {
+    if (!user) {
       setSdkLoading(false);
       return;
     }
@@ -71,8 +71,8 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
               intent: 'CAPTURE',
               purchase_units: [
                 {
-                  custom_id: `${user!.uid}:${selectedPlan}`,
-                  description: `TrustVault AI — ${planDef.name} Monthly Subscription`,
+                  custom_id: `${user!.id}:${selectedPlan}`,
+                  description: `SecurityFill — ${planDef.name} Monthly Subscription`,
                   amount: {
                     currency_code: 'USD',
                     value: planDef.monthlyUSD.toFixed(2),
@@ -98,12 +98,16 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
                 );
               }
 
-              const idToken = await user!.getIdToken();
+              const accessToken = await getAccessToken();
+              if (!accessToken) {
+                throw new Error('Please sign in again to verify your PayPal payment.');
+              }
+
               const verifyResponse = await fetch('/api/paypal/verify-order', {
                 method: 'POST',
                 headers: {
                   'Content-Type': 'application/json',
-                  Authorization: `Bearer ${idToken}`,
+                  Authorization: `Bearer ${accessToken}`,
                 },
                 body: JSON.stringify({
                   orderId,
@@ -141,7 +145,7 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
               });
 
               setSuccessMsg(
-                `Server-verified payment completed (${verifiedPayload.orderId || orderId}). TrustVault AI ${planDef.name} features are now unlocked.`
+                `Server-verified payment completed (${verifiedPayload.orderId || orderId}). SecurityFill ${planDef.name} features are now unlocked.`
               );
               onSuccess?.(selectedPlan, verifiedPayload.orderId || orderId);
             } catch (err) {
@@ -192,13 +196,13 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
         void buttonsInstance.close().catch(() => undefined);
       }
     };
-  }, [selectedPlan, planDef.monthlyUSD, planDef.name, user, unlockPaidPlanFromPayPal, onSuccess]);
+  }, [selectedPlan, planDef.monthlyUSD, planDef.name, user, getAccessToken, unlockPaidPlanFromPayPal, onSuccess]);
 
   if (!user) {
     return (
       <div className="p-4 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-between gap-4">
         <p className="text-xs text-amber-200 leading-relaxed">
-          Sign in with Google or Email first so PayPal unlocks paid features on your account immediately after payment.
+          Sign in with your SecurityFill account first so PayPal unlocks paid features immediately after payment.
         </p>
         <Link
           to="/login"
@@ -206,23 +210,6 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
           className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white whitespace-nowrap shrink-0"
         >
           Sign In
-        </Link>
-      </div>
-    );
-  }
-
-  if (!user.emailVerified) {
-    return (
-      <div className="p-4 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-between gap-4">
-        <p className="text-xs text-amber-200 leading-relaxed">
-          Verify your email address before completing PayPal checkout.
-        </p>
-        <Link
-          to="/login"
-          onClick={onNavigateAway}
-          className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white whitespace-nowrap shrink-0"
-        >
-          Verify Email
         </Link>
       </div>
     );

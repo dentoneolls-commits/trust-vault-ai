@@ -1,4 +1,4 @@
-import type { FirestoreTimestampLike, TrialStatus, UserProfile } from '../types';
+import type { TrialStatus, UserProfile } from '../types';
 
 export const TRIAL_DURATION_MS = 24 * 60 * 60 * 1000; // 24 hours
 
@@ -55,7 +55,7 @@ function getCanvasFingerprintSignal(): string {
     ctx.fillStyle = '#1e3a8a';
     ctx.fillRect(10, 8, 90, 24);
     ctx.fillStyle = '#f8fafc';
-    ctx.fillText('TrustVault-FP-24H', 14, 14);
+    ctx.fillText('SecurityFill-FP-24H', 14, 14);
     return canvas.toDataURL();
   } catch {
     return 'canvas-err';
@@ -114,13 +114,14 @@ export async function getBrowserFingerprint(): Promise<{
   return { fingerprintHash, userAgentSummary };
 }
 
-function extractTimestampMs(ts?: FirestoreTimestampLike | null): number | null {
-  if (!ts) return null;
-  if (typeof ts.toMillis === 'function') {
-    return ts.toMillis();
+function extractTimestampMs(ts?: string | number | null): number | null {
+  if (ts === null || ts === undefined) return null;
+  if (typeof ts === 'number' && Number.isFinite(ts)) {
+    return ts;
   }
-  if (typeof ts.seconds === 'number') {
-    return ts.seconds * 1000 + Math.floor((ts.nanoseconds || 0) / 1e6);
+  if (typeof ts === 'string' && ts.trim()) {
+    const parsed = Date.parse(ts);
+    return Number.isFinite(parsed) ? parsed : null;
   }
   return null;
 }

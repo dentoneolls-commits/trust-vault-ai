@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "TrustVault AI",
-  "short_name": "TrustVault",
+  "name": "SecurityFill",
+  "short_name": "SecurityFill",
   "description": "Enterprise AI Security Questionnaire & Vendor Compliance Worker powered by Gemini 2.5 Pro.",
   "start_url": "/",
   "scope": "/",
